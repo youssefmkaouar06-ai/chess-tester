@@ -46,7 +46,7 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 <h1>Stockfish Board Tester</h1>
 <div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
 <div id="cam" hidden><video id="video" playsinline muted></video><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
-<p id="hint" hidden>Drag the corners until the orange grid sits on your board. "Near" is the side closest to you. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check the board instead.</p>
+<p id="hint" hidden>The orange grid finds your board by itself. Red means it has not found it yet: get the whole board in the picture, or drag the corners. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check the board instead.</p>
 <div class="row" id="camrow"><button class="btn" id="camera">Turn on camera</button><button class="btn" id="auto">Auto check: on</button></div>
 <div id="board"></div>
 <div id="setup" hidden><p>The camera sees colors, not piece types, so check my guess. To fix a square, pick a piece here, then tap the square.</p><div id="kit"></div><div class="row"><button class="btn main" id="goW">White moves next</button><button class="btn main" id="goB">Black moves next</button></div><div class="row"><button class="btn" id="quit">Cancel</button></div></div>
@@ -99,6 +99,7 @@ function ending(){
 const engineTurn = () => started && !ending() && (game.turn() === near || $('far').value === 'sf');
 
 function draw(){
+  if(started && !setup) try{ localStorage.setItem('position', game.fen()); }catch(_){}
   const board = $('board'); board.innerHTML = '';
   const targets = selected ? game.moves({square:selected,verbose:true}).map(m => m.to) : [];
   for(let r = 0; r < 8; r++) for(let c = 0; c < 8; c++){
@@ -190,6 +191,7 @@ const CELL = 16, SIZE = CELL * 8;
 const shot = document.createElement('canvas'), ctx = shot.getContext('2d', {willReadFrequently:true});
 let stream = null, watcher = null, auto = true, lock = null, scanning = false;
 let ref = null, refPos = null, prev = null, moved = false, still = 0;
+let found = false; // the grid is really on the board
 let touched = false, lost = false, dragging = false, tick = 0, retry = 0, lastSearch = 0;
 let corners = [[20,85],[80,85],[75,20],[25,20]]; // near left, near right, far right, far left (percent)
 try{ const c = JSON.parse(localStorage.getItem('corners')); if(Array.isArray(c) && c.length === 4 && c.flat().every(Number.isFinite)) corners = c; }catch(_){}
@@ -336,37 +338,123 @@ function settle(f, q, goal){ // the pattern repeats, so try the grid moved over 
   }
   return [q, best];
 }
-function search(f, goal){ // after a big jump, look around the last known place
-  const base = mapper(), k = f.H/f.W, pts = [], buf = new Float32Array(LOW*LOW), found = [];
-  const cx = corners.reduce((t,c) => t+c[0],0)/4, cy = corners.reduce((t,c) => t+c[1],0)/4;
-  for(let y = 0; y < LOW; y++) for(let x = 0; x < LOW; x++){ const [a,b] = base((x+.5)/LOW, (y+.5)/LOW); pts.push(a-cx, (b-cy)*k); }
-  const step = Math.max(1.5, Math.sqrt(Math.abs((corners[1][0]-corners[0][0])*(corners[3][1]-corners[0][1])*k))/8*.35);
-  for(const zoom of [.85,1,1.18]) for(const turn of [-.2,-.1,0,.1,.2]){
-    const c = Math.cos(turn)*zoom, s = Math.sin(turn)*zoom;
-    for(let dy = -10; dy <= 10; dy++) for(let dx = -10; dx <= 10; dx++){
-      const X = cx+dx*step, Y = cy+dy*step/k;
-      for(let i = 0; i < buf.length; i++){ const a = pts[i*2], b = pts[i*2+1]; buf[i] = grey(f, X+a*c-b*s, Y+(a*s+b*c)/k); }
-      found.push([alike(buf, goal), X, Y, c, s]);
+// ---- Finding the board anywhere in the picture ----
+// How well a grid fits: near its corners, every square must have the right shade. 1 is perfect.
+function fits(f, q){
+  const at = mapper(q), v = [];
+  for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++){
+    const n = []; for(const [a,b] of [[.13,.13],[.87,.13],[.13,.87],[.87,.87],[.13,.5],[.87,.5],[.5,.13],[.5,.87]]) n.push(grey(f, ...at((i+a)/8, (j+b)/8)));
+    v.push(n.sort((x,y) => x-y));
+  }
+  // Compare each square with its neighbours, so uneven light does not matter.
+  let good = 0, all = 0;
+  for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++) for(const [x,y] of [[1,0],[0,1]]){
+    if(i+x > 7 || j+y > 7) continue;
+    const a = v[j*8+i], b = v[(j+y)*8+i+x], lit = (i+j)%2 ? a : b, dark = (i+j)%2 ? b : a;
+    all++; if(lit[5] - dark[4] > 14 && lit[4] - dark[3] > 10) good++;
+  }
+  return good/all;
+}
+function locate(f){
+  const {W,H,px} = f, T = H, g = new Float32Array(W*H), R = new Float32Array(W*H);
+  for(let i = 0; i < W*H; i++) g[i] = px[i*4]*.3 + px[i*4+1]*.59 + px[i*4+2]*.11;
+  // Points where four squares meet look like an X: opposite sides match, sides at right angles differ.
+  const spots = [];
+  for(const rad of [5,8]){
+    const ring = [...Array(16)].map((_,k) => Math.round(Math.sin(k*Math.PI/8)*rad)*W + Math.round(Math.cos(k*Math.PI/8)*rad)); R.fill(0);
+    for(let y = 10; y < H-10; y++) for(let x = 10; x < W-10; x++){
+      const p = y*W+x; if(Math.abs(g[p+ring[0]] + g[p+ring[8]] - g[p+ring[4]] - g[p+ring[12]]) + Math.abs(g[p+ring[2]] + g[p+ring[10]] - g[p+ring[6]] - g[p+ring[14]]) < 40) continue;
+      let sum = 0, dif = 0, mean = 0;
+      for(let k = 0; k < 4; k++) sum += Math.abs(g[p+ring[k]] + g[p+ring[k+8]] - g[p+ring[k+4]] - g[p+ring[k+12]]);
+      for(let k = 0; k < 8; k++){ dif += Math.abs(g[p+ring[k]] - g[p+ring[k+8]]); mean += g[p+ring[k]] + g[p+ring[k+8]]; }
+      R[p] = sum - dif - Math.abs(mean/16 - (g[p]+g[p+1]+g[p-1]+g[p+W]+g[p-W])/5)*4;
+    }
+    for(let y = 10; y < H-10; y++) for(let x = 10; x < W-10; x++){
+      const p = y*W+x, n = R[p]; if(n < 45) continue;
+      let top = true; for(let b = -5; b <= 5 && top; b++) for(let a = -5; a <= 5; a++) if(R[p+b*W+a] > n || (R[p+b*W+a] === n && (b < 0 || (!b && a < 0)))){ top = false; break; }
+      if(top) spots.push([x,y,n]);
     }
   }
-  found.sort((a,b) => b[0]-a[0]);
-  let win = null, top = .5;
-  for(const [,X,Y,c,s] of found.slice(0,5)){
-    const q = snap(f, corners.map(([x,y]) => { const a = x-cx, b = (y-cy)*k; return [X+a*c-b*s, Y+(a*s+b*c)/k]; }));
-    if(!q) continue;
-    const [n, a] = settle(f, q, goal); if(a > top){ top = a; win = n; }
+  spots.sort((a,b) => b[2]-a[2]);
+  const pts = []; for(const t of spots){ if(pts.length > 320) break; if(!pts.some(o => Math.hypot(o[0]-t[0],o[1]-t[1]) < 6)) pts.push(t); }
+  // Which way each X faces. Neighbouring points on a chessboard always face opposite ways.
+  for(const t of pts){
+    let c = 0, z = 0;
+    for(const rad of [5,8]) for(let k = 0; k < 16; k++){ const a = k*Math.PI/8, n = g[Math.round(t[1]+Math.sin(a)*rad)*W + Math.round(t[0]+Math.cos(a)*rad)]; c += n*Math.cos(2*a); z += n*Math.sin(2*a); }
+    const m = Math.hypot(c,z) || 1; t[3] = c/m; t[4] = z/m;
   }
-  return win;
+  const facing = (a,b) => a[3]*b[3] + a[4]*b[4];
+  const near = (x,y,lim,like,sign) => { let m = lim, w = -1; for(let i = 0; i < pts.length; i++){ const t = pts[i], d = Math.hypot(t[0]-x,t[1]-y); if(d < m && facing(t,like)*sign > .35){ m = d; w = i; } } return w; };
+  const plans = [], done = new Set();
+  for(let s = 0; s < Math.min(pts.length, 110); s++){
+    if(done.has(s)) continue; // already part of a good grid
+    const O = pts[s], [X,Y] = O;
+    const close = pts.map((t,i) => [Math.hypot(t[0]-X,t[1]-Y),i]).filter(d => d[0] > 12 && d[0] < W/5 && facing(pts[d[1]],O) < -.35).sort((a,b) => a[0]-b[0]).slice(0,8);
+    for(const [la,ia] of close) for(const [lb,ib] of close){
+      const A = pts[ia], B = pts[ib], ux = A[0]-X, uy = A[1]-Y, vx = B[0]-X, vy = B[1]-Y;
+      if(ux <= 0 || Math.abs(uy) > ux*1.2 || vy >= 0 || (ux*vy - uy*vx)/(la*lb) > -.5 || la/lb > 2.8 || lb/la > 2.8) continue;
+      const net = new Map([['0,0',s]]), used = new Set([s]), todo = [[0,0,ux,uy,vx,vy]];
+      while(todo.length){
+        const [i,j,ax,ay,bx,by] = todo.shift(), P = pts[net.get(i+','+j)];
+        for(const [di,dj,sx,sy] of [[1,0,ax,ay],[-1,0,-ax,-ay],[0,1,bx,by],[0,-1,-bx,-by]]){
+          const key = (i+di)+','+(j+dj); if(net.has(key) || Math.abs(i+di) > 6 || Math.abs(j+dj) > 6) continue;
+          const w = near(P[0]+sx, P[1]+sy, Math.hypot(sx,sy)*.25, P, -1); if(w < 0 || used.has(w)) continue;
+          net.set(key, w); used.add(w); const Q = pts[w], nx = (Q[0]-P[0])*(di+dj), ny = (Q[1]-P[1])*(di+dj);
+          todo.push(di ? [i+di,j,nx,ny,bx,by] : [i,j+dj,ax,ay,nx,ny]);
+        }
+      }
+      if(net.size < 7) continue;
+      // Fit the whole grid, then pick up points beyond gaps left by pieces.
+      let list = [...net].map(([k,w]) => [...k.split(',').map(Number), w]), H = null;
+      for(let k = 0; k < 4; k++){
+        if(new Set(list.map(l => l[0])).size < 2 || new Set(list.map(l => l[1])).size < 2 || list.length < 6){ H = null; break; }
+        H = fit(list.map(([i,j,w]) => [i/8, j/8, pts[w][0]/W*100, pts[w][1]/T*100])); if(!H || !sane(H)){ H = null; break; }
+        const at = mapper(H), next = [];
+        for(let j = -6; j <= 6; j++) for(let i = -6; i <= 6; i++){
+          const [x,y] = at(i/8,j/8), [x2,y2] = at((i+1)/8,j/8), [x3,y3] = at(i/8,(j+1)/8), px1 = x*W/100, py1 = y*T/100;
+          if(!(px1 > 0 && py1 > 0 && px1 < W && py1 < T)) continue;
+          const step = Math.min(Math.hypot((x2-x)*W/100,(y2-y)*T/100), Math.hypot((x3-x)*W/100,(y3-y)*T/100)); if(step < 9 || step > W/4) continue;
+          const w = near(px1, py1, step*(k < 2 ? .22 : .13), O, (i+j)%2 ? -1 : 1); if(w >= 0) next.push([i,j,w]);
+        }
+        list = next;
+      }
+      if(!H || list.length < 12) continue;
+      plans.push([list.length, H, list]);
+      if(list.length > 24) list.forEach(l => done.add(l[2]));
+    }
+  }
+  plans.sort((a,b) => b[0]-a[0]);
+  let win = null, top = 0, second = 0;
+  for(const [, H, list] of plans.slice(0,8)){
+    const at = mapper(H), is = list.map(l => l[0]), js = list.map(l => l[1]);
+    // The points may cover only part of the board, so slide an 8x8 window over them and keep the best.
+    for(let ci = Math.min(...is)-6; ci <= Math.max(...is); ci++) for(let cj = Math.min(...js)-6; cj <= Math.max(...js); cj++){
+      const inside = list.filter(([i,j]) => i >= ci && i < ci+7 && j >= cj && j < cj+7).length; if(inside < list.length*.85) continue;
+      const q = [[0,0],[1,0],[1,1],[0,1]].map(([u,v]) => at((ci-1)/8+u, (cj-1)/8+v)); if(!sane(q) || q.some(c => c.some(n => n < -3 || n > 103))) continue;
+      const n = fits(f, q); if(n > top){ if(win && Math.hypot(win[0][0]-q[0][0], win[0][1]-q[0][1]) > 3) second = top; top = n; win = q; } else if(n > second && Math.hypot(win[0][0]-q[0][0], win[0][1]-q[0][1]) > 3) second = n;
+    }
+  }
+  if(!win) return null;
+  const q = snap(f, win), n = q ? fits(f, q) : 0;
+  if(Math.max(n, top) < FIT || Math.max(n, top) - second < .04) return null; // unsure: better to keep looking
+  return n >= top - .03 ? q : win;
 }
+const FIT = .86;
 function grab(){ // follow the board, then return its flattened picture
   const f = photo(); if(!f || dragging) return null;
   const goal = ref && thumb(ref);
   let q = lost ? null : snap(f, corners);
+  if(q && !goal && fits(f, q) < FIT) q = null;
+  if(!q && Date.now() - lastSearch > 500){ // not on the board: look for it in the whole picture
+    q = locate(f); lastSearch = Date.now();
+    if(q && goal && alike(sample(f,q), goal) < .35) q = null;
+  }
+  found = !!q;
   if(q && goal){ const [n, a] = settle(f, q, goal); q = a < .35 ? null : n; }
-  if(!q && goal && Date.now() - lastSearch > 350){ q = search(f, goal); lastSearch = Date.now(); }
   if(q) corners = q;
   else if(ref){ lost = touched = true; $('cam').classList.add('lost'); return null; }
-  lost = false; $('cam').classList.remove('lost'); drawGrid();
+  lost = false; $('cam').classList.toggle('lost', !found); drawGrid();
+  if(!found) return null;
   // Squares outside the picture cannot be read.
   return !ref || corners.every(c => c.every(n => n > -2 && n < 102)) ? flatten(f) : null;
 }
@@ -497,7 +585,7 @@ function centre(f){
 async function cameraStart(){
   $('move').textContent = 'Hold still...'; $('status').textContent = 'Taking the starting picture.';
   ref = null; lost = false;
-  const p = photo(); if(p) centre(p);
+  const p = photo(), here = p && locate(p); if(here) corners = here; if(p) centre(p);
   const f = await steady();
   if(!f){ $('move').textContent = 'No clear picture'; $('status').textContent = 'Keep the whole board in view with no hands over it, then start again.'; speak('I need a clear view of the board. Start again.'); return false; }
   const light = rows => { let t = 0, n = 0; for(const j of rows) for(let y = 4; y < 12; y++) for(let x = 0; x < SIZE; x++){ if(x%CELL < 5 || x%CELL > 10) continue; const p = ((j*CELL+y)*SIZE+x)*3; t += f[p]+f[p+1]+f[p+2]; n += 3; } return t/n; };
@@ -548,8 +636,9 @@ async function scan(manual){
 // ---- Joining a game already in progress ----
 async function sync(){
   if(setup || !stream) return;
-  cancel(); $('move').textContent = 'Reading the board...'; $('status').textContent = 'Keep your hands out of the picture.';
-  const f = await steady();
+  cancel(); scanning = true; $('move').textContent = 'Reading the board...'; $('status').textContent = 'Keep your hands out of the picture.';
+  const p = photo(), here = p && locate(p); if(here){ corners = here; ref = null; lost = false; }
+  const f = await steady(); scanning = false;
   if(!f || !stream){ $('status').textContent = 'I cannot see the whole board clearly. Bring all four corners into view.'; speak('I cannot see the whole board.'); next(); return; }
   const fs = features(f); let kinds;
   if(started && Object.keys(looks).length === 6) kinds = judge(fs, looks).map(d => KINDS[d.indexOf(Math.min(...d))]);
@@ -571,15 +660,21 @@ async function sync(){
   $('board').scrollIntoView({block:'start'});
 }
 function guess(){ // work out which piece is where from the last known position and the colors seen
-  const from = started ? game : new Chess(), now = {}; setup = {};
+  const now = {}; setup = {};
   seen.kinds.forEach((k,i) => { if(k) now['abcdefgh'[near === 'w' ? i%8 : 7-i%8] + (near === 'w' ? (i>>3)+1 : 8-(i>>3))] = k; });
+  // Start from the game being followed, the last game this phone followed, or a new game: whichever explains the board best.
+  const starts = [new Chess()]; let best = 1e9;
+  if(started) starts.splice(0, 1, game);
+  else try{ const g = new Chess(), t = localStorage.getItem('position'); if(t && g.load(t)) starts.unshift(g); }catch(_){}
+  for(const from of starts){
+    const out = {}; let total = 0;
   for(const c of ['w','b']){
     const mine = {}, home = c === 'w' ? '1' : '8', is = q => now[q+home] === c;
     for(const q of from.SQUARES){ const p = from.get(q); if(p && p.color === c) mine[q] = p.type; }
     if(mine['e'+home] === 'k' && !is('e')) for(const [r,k,t] of [['h','g','f'],['a','c','d']])
       if(mine[r+home] === 'r' && !is(r) && is(k) && is(t)){ delete mine['e'+home]; delete mine[r+home]; mine[k+home] = 'k'; mine[t+home] = 'r'; break; }
     const gone = [], fresh = [];
-    for(const q of from.SQUARES) if(now[q] === c){ if(mine[q]) setup[q] = {color:c,type:mine[q]}; else fresh.push(q); } else if(mine[q]) gone.push([q,mine[q]]);
+    for(const q of from.SQUARES) if(now[q] === c){ if(mine[q]) out[q] = {color:c,type:mine[q]}; else fresh.push(q); } else if(mine[q]) gone.push([q,mine[q]]);
     // Cheapest way for the missing pieces to have reached the new squares.
     const hop = ([a,t],b) => {
       const dx = Math.abs(a.charCodeAt(0)-b.charCodeAt(0)), up = (b[1]-a[1])*(c === 'w' ? 1 : -1), dy = Math.abs(up), line = !dx || !dy, slant = dx === dy;
@@ -602,7 +697,9 @@ function guess(){ // work out which piece is where from the last known position 
     });
     const king = gone.findIndex(g => g[1] === 'k'); let win = null;
     for(const [used,[n,list]] of paths){ const m = n + (king >= 0 && !(used>>king & 1) ? 500 : 0); if(!win || m < win[0]) win = [m, list]; }
-    fresh.forEach((q,i) => { setup[q] = {color:c, type:win[1][i] === 'p' && (q[1] === '1' || q[1] === '8') ? 'q' : win[1][i]}; });
+    total += win[0]; fresh.forEach((q,i) => { out[q] = {color:c, type:win[1][i] === 'p' && (q[1] === '1' || q[1] === '8') ? 'q' : win[1][i]}; });
+  }
+    if(total < best){ best = total; setup = out; }
   }
   selected = null; last = started ? last : null; draw();
 }
@@ -633,8 +730,10 @@ $('goW').onclick = () => join('w'); $('goB').onclick = () => join('b');
 $('quit').onclick = () => { closeSetup(); $('move').textContent = started ? 'Sync cancelled' : 'Camera on'; draw(); status(); next(); };
 
 function watch(){
-  if(dragging || setup) return;
+  if(dragging) return;
   const f = grab();
+  if(setup) return;
+  if(!started && !scanning) $('status').textContent = found ? 'Board found. Start a new game, or check the board if one is going.' : 'Looking for the board. Get all of it in the picture.';
   if(!started || !ref) return;
   if(lost){ prev = null; moved = true; still = 0; $('status').textContent = 'Looking for the board. Bring all four corners into view.'; return; }
   if(!f || scanning || ++tick % 3) return;
