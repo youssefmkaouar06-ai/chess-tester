@@ -65,7 +65,8 @@ const $ = id => document.getElementById(id);
 const names = {p:'pawn',n:'knight',b:'bishop',r:'rook',q:'queen',k:'king'};
 const glyph = {k:'\u265A',q:'\u265B',r:'\u265C',b:'\u265D',n:'\u265E',p:'\u265F'};
 const game = new Chess();
-let started = false, near = 'w', selected = null, last = null;
+let lastFen = ''; // the position before the last move
+let started = false, near = 'w', selected = null, last = null, earlier = '';
 let engine = null, ready = false, searching = false, stale = 0, timer = null;
 
 function speak(text, queue){
@@ -105,7 +106,7 @@ function draw(){
     b.onclick = () => tap(s);
     board.append(b);
   }
-  $('log').textContent = game.pgn({max_width:0}) || 'No moves yet.';
+  $('log').textContent = (earlier + game.pgn().replace(/\[.*?\]\s*/g, '')) || 'No moves yet.';
 }
 function status(){
   $('status').textContent = !ready ? 'Loading Stockfish...' : !started ? 'Pick the closer color, then start.' :
@@ -157,7 +158,7 @@ function checkBoard(){
 $('new').onclick = async () => {
   cancel(); started = false;
   if(stream && !await cameraStart()) return;
-  near = $('near').value; game.reset(); started = true; last = selected = null;
+  near = $('near').value; game.reset(); started = true; last = selected = null; earlier = '';
   $('move').textContent = 'Stockfish is ' + side(near);
   speak('New game. Stockfish is ' + side(near) + '.');
   draw(); status(); next();
@@ -364,12 +365,13 @@ function median(list){ return [...list].sort((a,b) => a-b)[list.length>>1]; }
 function features(a){ // per square: how busy it is, how bright, how dark its darkest part is
   const out = [];
   for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++){
-    const v = []; let t = 0, tt = 0;
+    const v = []; let t = 0, e = 0; // e adds up fine detail, which soft shadows do not have
     for(let y = 3; y < 13; y++) for(let x = 3; x < 13; x++){
-      const p = ((j*CELL+y)*SIZE + i*CELL+x)*3, n = a[p]*.3 + a[p+1]*.59 + a[p+2]*.11; v.push(n); t += n; tt += n*n;
+      const p = ((j*CELL+y)*SIZE + i*CELL+x)*3, at = q => a[q]*.3 + a[q+1]*.59 + a[q+2]*.11, n = at(p);
+      v.push(n); t += n; e += Math.abs(at(p+3) - n) + Math.abs(at(p+SIZE*3) - n);
     }
     v.sort((x,y) => x-y);
-    out.push([Math.log(Math.sqrt(Math.max(0, tt/100 - t*t/1e4)) + 3), t/100, v[10]]);
+    out.push([Math.log(e/100 + 3), t/100, v[10]]);
   }
   const lit = median(out.filter((_,i) => shade(i)).map(f => f[1])) || 1;
   return out.map(([a,b,c]) => [a, b/lit, c/lit]);
@@ -402,20 +404,47 @@ function position(g){ // same order as the picture: near row first, left to righ
 }
 function read(frame){
   const now = position(game), list = [{kind:'same', pos:now}], fs = features(frame), kinds = learn(fs, refPos), fits = judge(fs, kinds);
-  const bad = (p,i) => fits[i][KINDS.indexOf(p[0]||'')];
+  const bad = (k,i) => fits[i][KINDS.indexOf(k)], price = pos => pos.reduce((t,p,i) => t + bad(p[0]||'',i), 0);
   if(now.join() !== refPos.join()) list.push({kind:'waiting', pos:refPos});
-  if(!engineTurn() && !ending()) for(const m of game.moves({verbose:true})){
-    if(m.promotion && m.promotion !== 'q') continue;
-    const g = new Chess(game.fen()); g.move(m); list.push({kind:'move', move:m, pos:position(g)});
+  const replies = (g, add) => { for(const m of g.moves({verbose:true})) if(!m.promotion || m.promotion === 'q'){ g.move(m); add(m, position(g)); g.undo(); } };
+  if(!engineTurn() && !ending()) replies(new Chess(game.fen()), (m,pos) => list.push({kind:'move', move:m, pos}));
+  const best = () => { for(const o of list) o.cost = price(o.pos); list.sort((a,b) => a.cost - b.cost); };
+  best();
+  // Nothing fits well: maybe Stockfish's move was swapped for another one, or left out.
+  if(list[0].cost > 1 && last && last.color === near && $('far').value === 'me'){
+    const plan = list[0].cost, before = new Chess(game.fen()); before.load(lastFen);
+    const spot = q => { const f = 'abcdefgh'.indexOf(q[0]), k = +q[1]; return near === 'w' ? (k-1)*8 + f : (8-k)*8 + 7-f; };
+    replies(before, (m,pos) => {
+      if(m.san === last.san || (bad('', spot(m.from)) > .5 && bad(near === 'w' ? 'b' : 'w', spot(m.from)) > .5)) return;
+      list.push({kind:'swap', swap:m, pos});
+      if(!before.game_over()) replies(new Chess(before.fen()), (n,after) => list.push({kind:'swap', swap:m, move:n, pos:after}));
+    });
+    if(!before.in_check()){
+      const f = lastFen.split(' '); f[1] = near === 'w' ? 'b' : 'w'; f[3] = '-';
+      const g = new Chess(); if(g.load(f.join(' '))) replies(g, (n,pos) => list.push({kind:'skip', fen:f.join(' '), move:n, pos}));
+    }
+    best();
+    if(['swap','skip'].includes(list[0].kind) && plan - list[0].cost < 1.2) return null;
   }
-  for(const o of list) o.cost = o.pos.reduce((t,p,i) => t + bad(p,i), 0);
-  list.sort((a,b) => a.cost - b.cost);
   // Accept only a clear winner whose changed squares all look right.
-  const top = list[0], next = list[1];
+  const top = list[0], look = pos => pos.map(p => p[0]||'-').join(''), next = list.find(o => look(o.pos) !== look(top.pos));
   if(top.cost > 7 || (next && next.cost - top.cost < .6)) return null;
-  if(top.pos.some((p,i) => (p[0]||'') !== (refPos[i][0]||'') && bad(p,i) > .5)) return null;
+  if(top.pos.some((p,i) => (p[0]||'') !== (refPos[i][0]||'') && bad(p[0]||'',i) > .5)) return null;
+  // Two different explanations of the same picture: ask rather than guess.
+  if(['swap','skip'].includes(top.kind) && list.some(o => o !== top && look(o.pos) === look(top.pos))) return null;
   top.clean = true; looks = learn(fs, top.pos);
   return top;
+}
+// A rook next to its king may be the first half of castling, so give the king time to follow.
+let half = 0;
+function halfCastle(r){
+  const m = r.move || r.swap; if(!m || m.piece !== 'r') return false;
+  const g = new Chess(); g.load(r.move ? (r.kind === 'move' ? game.fen() : r.kind === 'skip' ? r.fen : lastFen) : lastFen);
+  if(r.kind === 'swap' && r.move) g.move(r.swap);
+  const side = {h1f1:'k',a1d1:'q',h8f8:'k',a8d8:'q'}[m.from+m.to];
+  if(!side || !g.moves({verbose:true}).some(n => n.flags.includes(side))) return false;
+  if(!half) half = Date.now();
+  return Date.now() - half < 4000;
 }
 function motion(a, b){ // squares that changed a lot between two pictures: a hand is in the way
   let n = 0;
@@ -479,10 +508,22 @@ async function scan(manual){
       if(r.clean){ ref = f; touched = false; }
       if(manual) speak('First play ' + side(last.color) + ' ' + words(last) + '.');
       $('status').textContent = 'Play ' + side(last.color) + ' ' + last.san + ' on your board first.';
+    } else if(halfCastle(r)){
+      $('status').textContent = 'Rook seen. If you are castling, move the king too.';
     } else {
+      half = 0;
       if(r.kind === 'move' || r.clean || r.pos.join() !== refPos.join()){ ref = f; refPos = r.pos; touched = false; }
-      if(r.kind === 'move') played(game.move({from:r.move.from,to:r.move.to,promotion:'q'}));
-      else {
+      const go = m => game.move({from:m.from,to:m.to,promotion:'q'});
+      if(r.kind === 'move') played(go(r.move));
+      else if(r.kind === 'skip'){
+        game.undo(); earlier += game.pgn().replace(/\[.*?\]\s*/g, '') + ' (' + side(near) + ' skipped) '; game.load(r.fen);
+        speak(side(near) + ' skipped a move.', true); played(go(r.move));
+      } else if(r.kind === 'swap'){
+        game.undo(); last = go(r.swap); selected = null;
+        $('move').textContent = side(near) + ': ' + last.san;
+        speak('You played ' + words(last) + ' instead.', true);
+        if(r.move) played(go(r.move)); else { draw(); status(); next(); }
+      } else {
         status();
         if(manual) speak('The board matches. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') + (ending() || side(game.turn()) + ' to move.'));
       }
@@ -561,7 +602,7 @@ try{
     if(line.startsWith('bestmove')){
       if(stale){ stale--; return; }
       searching = false;
-      const u = line.split(' ')[1];
+      const u = line.split(' ')[1]; lastFen = game.fen();
       const m = game.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]});
       if(m) played(m);
     }
