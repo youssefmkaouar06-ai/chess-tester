@@ -33,6 +33,11 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 #cam.play .pin{opacity:.35}
 .pin{position:absolute;width:48px;height:48px;margin:-24px 0 0 -24px;border-radius:50%;border:3px solid #f09a4a;background:#0003;color:#fff;font:700 11px/1.1 system-ui;display:flex;align-items:flex-end;justify-content:center;text-align:center;text-shadow:0 0 3px #000,0 0 3px #000;touch-action:none;cursor:grab}
 #camrow{margin:0 0 10px}
+#setup{margin:0 0 10px;font-size:14px;color:#b4c7bd}
+#setup[hidden]{display:none}
+#kit{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-top:8px}
+#kit button{height:44px;border:2px solid transparent;border-radius:6px;background:#8fa99a;font-size:26px;padding:0}
+#kit .on{border-color:#f09a4a;background:#c9d6c5}
 #hint{font-size:14px;color:#b4c7bd;margin:0 0 10px}
 </style>
 </head>
@@ -41,9 +46,10 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 <h1>Stockfish Board Tester</h1>
 <div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
 <div id="cam" hidden><video id="video" playsinline muted></video><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
-<p id="hint" hidden>Drag the corners until the orange grid sits on your board. "Near" is the side closest to you. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view.</p>
+<p id="hint" hidden>Drag the corners until the orange grid sits on your board. "Near" is the side closest to you. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check the board instead.</p>
 <div class="row" id="camrow"><button class="btn" id="camera">Turn on camera</button><button class="btn" id="auto">Auto check: on</button></div>
 <div id="board"></div>
+<div id="setup" hidden><p>The camera sees colors, not piece types, so check my guess. To fix a square, pick a piece here, then tap the square.</p><div id="kit"></div><div class="row"><button class="btn main" id="goW">White moves next</button><button class="btn main" id="goB">Black moves next</button></div><div class="row"><button class="btn" id="quit">Cancel</button></div></div>
 <div class="row">
 <button class="btn main" id="new">Start new game</button>
 <button class="btn" id="undo">Undo</button>
@@ -65,6 +71,7 @@ const $ = id => document.getElementById(id);
 const names = {p:'pawn',n:'knight',b:'bishop',r:'rook',q:'queen',k:'king'};
 const glyph = {k:'\u265A',q:'\u265B',r:'\u265C',b:'\u265D',n:'\u265E',p:'\u265F'};
 const game = new Chess();
+let setup = null, seen = null, tool = null; // used while matching a game already in progress
 let lastFen = ''; // the position before the last move
 let started = false, near = 'w', selected = null, last = null, earlier = '';
 let engine = null, ready = false, searching = false, stale = 0, timer = null;
@@ -96,7 +103,7 @@ function draw(){
   const targets = selected ? game.moves({square:selected,verbose:true}).map(m => m.to) : [];
   for(let r = 0; r < 8; r++) for(let c = 0; c < 8; c++){
     const file = near === 'w' ? c : 7 - c, rank = near === 'w' ? 8 - r : r + 1;
-    const s = 'abcdefgh'[file] + rank, p = game.get(s), b = document.createElement('button');
+    const s = 'abcdefgh'[file] + rank, p = setup ? setup[s] : game.get(s), b = document.createElement('button');
     b.className = 'sq ' + ((file + rank) % 2 ? 'd' : 'l') +
       (last && (s === last.from || s === last.to) ? ' last' : '') +
       (s === selected ? ' sel' : '') + (targets.includes(s) ? ' can' : '') + (p ? ' ' + p.color : '');
@@ -120,7 +127,7 @@ function played(m){
 }
 function next(){
   clearTimeout(timer);
-  if(!ready || searching || !engineTurn()) return;
+  if(!ready || searching || setup || !engineTurn()) return;
   // Leave time for each spoken move when Stockfish plays both sides.
   timer = setTimeout(() => {
     if(searching || !engineTurn()) return;
@@ -135,6 +142,7 @@ function cancel(){
   if(searching){ stale++; searching = false; engine.postMessage('stop'); }
 }
 function tap(s){
+  if(setup){ if(tool !== null){ if(tool) setup[s] = {color:tool[0],type:tool[1]}; else delete setup[s]; draw(); } return; }
   if(!started || engineTurn() || ending()) return;
   const p = game.get(s);
   if(selected){
@@ -146,7 +154,8 @@ function tap(s){
 }
 
 function checkBoard(){
-  if(!started) return speak('Start a game first.');
+  if(setup) return;
+  if(!started) return stream ? sync() : speak('Turn on the camera, or start a new game.');
   if(stream) return scan(true);
   cancel();
   const text = 'Board checked. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') +
@@ -156,7 +165,7 @@ function checkBoard(){
 }
 
 $('new').onclick = async () => {
-  cancel(); started = false;
+  closeSetup(); cancel(); started = false;
   if(stream && !await cameraStart()) return;
   near = $('near').value; game.reset(); started = true; last = selected = null; earlier = '';
   $('move').textContent = 'Stockfish is ' + side(near);
@@ -164,7 +173,7 @@ $('new').onclick = async () => {
   draw(); status(); next();
 };
 $('undo').onclick = () => {
-  if(!started) return;
+  if(!started || setup) return;
   cancel(); game.undo();
   if($('far').value === 'me') while(game.turn() === near && game.history().length) game.undo();
   last = game.history({verbose:true}).pop() || null; selected = null;
@@ -172,7 +181,7 @@ $('undo').onclick = () => {
 };
 $('check').onclick = checkBoard;
 $('far').onchange = () => { cancel(); selected = null; draw(); status(); next(); };
-$('near').onchange = () => { if(!started){ near = $('near').value; draw(); } else $('status').textContent = 'Start a new game to switch the closer color.'; };
+$('near').onchange = () => { if(setup){ near = $('near').value; guess(); } else if(!started){ near = $('near').value; draw(); } else $('status').textContent = 'Start a new game to switch the closer color.'; };
 
 // ---- Camera ----
 // The board is flattened to an 8x8 grid. Each square is judged empty, white or black from the
@@ -404,16 +413,18 @@ function position(g){ // same order as the picture: near row first, left to righ
 }
 function read(frame){
   const now = position(game), list = [{kind:'same', pos:now}], fs = features(frame), kinds = learn(fs, refPos), fits = judge(fs, kinds);
-  const bad = (k,i) => fits[i][KINDS.indexOf(k)], price = pos => pos.reduce((t,p,i) => t + bad(p[0]||'',i), 0);
+  const bad = (k,i) => fits[i][KINDS.indexOf(k)], price = o => o.pos.reduce((t,p,i) => t + (o.skip === i ? 0 : bad(p[0]||'',i)), 0);
+  const spot = q => { const f = 'abcdefgh'.indexOf(q[0]), k = +q[1]; return near === 'w' ? (k-1)*8 + f : (8-k)*8 + 7-f; };
+  // After castling, the tall king can lean over the corner the rook left, so that corner is not judged.
+  const corner = m => m && /[kq]/.test(m.flags) ? spot((m.flags.includes('k') ? 'h' : 'a') + m.from[1]) : -1;
   if(now.join() !== refPos.join()) list.push({kind:'waiting', pos:refPos});
   const replies = (g, add) => { for(const m of g.moves({verbose:true})) if(!m.promotion || m.promotion === 'q'){ g.move(m); add(m, position(g)); g.undo(); } };
   if(!engineTurn() && !ending()) replies(new Chess(game.fen()), (m,pos) => list.push({kind:'move', move:m, pos}));
-  const best = () => { for(const o of list) o.cost = price(o.pos); list.sort((a,b) => a.cost - b.cost); };
+  const best = () => { for(const o of list){ o.skip = Math.max(corner(o.move), corner(o.swap), o.kind === 'same' || o.kind === 'move' ? corner(last) : -1); o.cost = price(o); } list.sort((a,b) => a.cost - b.cost); };
   best();
   // Nothing fits well: maybe Stockfish's move was swapped for another one, or left out.
   if(list[0].cost > 1 && last && last.color === near && $('far').value === 'me'){
     const plan = list[0].cost, before = new Chess(game.fen()); before.load(lastFen);
-    const spot = q => { const f = 'abcdefgh'.indexOf(q[0]), k = +q[1]; return near === 'w' ? (k-1)*8 + f : (8-k)*8 + 7-f; };
     replies(before, (m,pos) => {
       if(m.san === last.san || (bad('', spot(m.from)) > .5 && bad(near === 'w' ? 'b' : 'w', spot(m.from)) > .5)) return;
       list.push({kind:'swap', swap:m, pos});
@@ -429,7 +440,7 @@ function read(frame){
   // Accept only a clear winner whose changed squares all look right.
   const top = list[0], look = pos => pos.map(p => p[0]||'-').join(''), next = list.find(o => look(o.pos) !== look(top.pos));
   if(top.cost > 7 || (next && next.cost - top.cost < .6)) return null;
-  if(top.pos.some((p,i) => (p[0]||'') !== (refPos[i][0]||'') && bad(p[0]||'',i) > .5)) return null;
+  if(top.pos.some((p,i) => i !== top.skip && (p[0]||'') !== (refPos[i][0]||'') && bad(p[0]||'',i) > .5)) return null;
   // Two different explanations of the same picture: ask rather than guess.
   if(['swap','skip'].includes(top.kind) && list.some(o => o !== top && look(o.pos) === look(top.pos))) return null;
   top.clean = true; looks = learn(fs, top.pos);
@@ -438,7 +449,8 @@ function read(frame){
 // A rook next to its king may be the first half of castling, so give the king time to follow.
 let half = 0;
 function halfCastle(r){
-  const m = r.move || r.swap; if(!m || m.piece !== 'r') return false;
+  const m = r.move || r.swap; if(!m || m.piece !== 'r') return half = 0;
+  if(r.kind === 'swap' && !r.move && last && /[kq]/.test(last.flags)) return true; // Stockfish is castling: wait for the king
   const g = new Chess(); g.load(r.move ? (r.kind === 'move' ? game.fen() : r.kind === 'skip' ? r.fen : lastFen) : lastFen);
   if(r.kind === 'swap' && r.move) g.move(r.swap);
   const side = {h1f1:'k',a1d1:'q',h8f8:'k',a8d8:'q'}[m.from+m.to];
@@ -464,11 +476,13 @@ async function steady(){ // wait for hands to leave the picture
 // whether the grid is on the right squares or has slipped over by one or two.
 function centre(f){
   const keep = corners, at = mapper(keep); let best = -1e9, win = keep;
-  for(let j = -2; j <= 2; j++) for(let i = -2; i <= 2; i++){
-    if((i+j)%2) continue;
+  const tries = [];
+  for(let j = -2; j <= 2; j++) for(let i = -2; i <= 2; i++) if((i+j)%2 === 0) tries.push([i,j]);
+  for(let j = -1; j <= 1; j += .5) for(let i = -1; i <= 1; i += .5) if(i%1 || j%1) tries.push([i,j]); // loosely dragged corners
+  for(const [i,j] of tries){
     let q = [[0,0],[1,0],[1,1],[0,1]].map(([u,v]) => at(u+i/8, v+j/8));
     if(!sane(q)) continue;
-    q = snap(f, q) || q; corners = q;
+    const fixed = snap(f, q); q = fixed || q; corners = q;
     const fs = features(flatten(f)), row = [], col = [];
     for(let k = 0; k < 8; k++){
       row.push(median(fs.slice(k*8, k*8+8).map(n => n[0])));
@@ -476,7 +490,7 @@ function centre(f){
       col.push(lit - dark);
     }
     const busy = Math.min(row[0],row[1],row[6],row[7]) - Math.max(...row.slice(2,6));
-    const n = busy + 2*Math.min(...col) - (i || j ? .1 : 0); if(n > best){ best = n; win = q; }
+    const n = busy + 2*Math.min(...col) - (i || j ? .1 : 0) - (fixed ? 0 : 1); if(n > best){ best = n; win = q; }
   }
   corners = win; drawGrid();
 }
@@ -493,17 +507,18 @@ async function cameraStart(){
   return true;
 }
 async function scan(manual){
-  if(scanning) return;
+  if(scanning || setup) return;
   if(engineTurn() && $('far').value === 'me'){ if(manual) speak('Stockfish is still choosing.'); else moved = true; return; }
   scanning = true;
   const fen = game.fen();
   try{
     const f = await steady();
-    if(!started || !stream || fen !== game.fen()) return;
+    if(!started || !stream || setup || fen !== game.fen()) return;
     const r = f && read(f);
     if(!r){
       $('status').textContent = f ? 'I could not read that. Check the grid lines up, or tap the move on the board below.' : 'I cannot see the whole board clearly. Bring all four corners into view.';
-      if(manual) speak(f ? 'I could not read the board.' : 'I cannot see the whole board.');
+      if(manual && f) setTimeout(sync, 0);
+      else if(manual) speak('I cannot see the whole board.');
     } else if(r.kind === 'waiting'){
       if(r.clean){ ref = f; touched = false; }
       if(manual) speak('First play ' + side(last.color) + ' ' + words(last) + '.');
@@ -530,8 +545,95 @@ async function scan(manual){
     }
   } finally { scanning = false; }
 }
+// ---- Joining a game already in progress ----
+async function sync(){
+  if(setup || !stream) return;
+  cancel(); $('move').textContent = 'Reading the board...'; $('status').textContent = 'Keep your hands out of the picture.';
+  const f = await steady();
+  if(!f || !stream){ $('status').textContent = 'I cannot see the whole board clearly. Bring all four corners into view.'; speak('I cannot see the whole board.'); next(); return; }
+  const fs = features(f); let kinds;
+  if(started && Object.keys(looks).length === 6) kinds = judge(fs, looks).map(d => KINDS[d.indexOf(Math.min(...d))]);
+  else {
+    // No earlier pictures to go by: busy squares hold pieces, and bright pieces are white.
+    const split = v => { let a = Math.min(...v), b = Math.max(...v); for(let k = 0; k < 20; k++){ const c = (a+b)/2, lo = v.filter(n => n <= c), hi = v.filter(n => n > c); if(!hi.length) break; a = lo.reduce((t,n) => t+n,0)/lo.length; b = hi.reduce((t,n) => t+n,0)/hi.length; } return (a+b)/2; };
+    const base = [0,1].map(k => { const v = fs.filter((_,i) => shade(i) === k).map(n => n[0]).sort((a,b) => a-b); return v[4]; });
+    const busy = fs.map((n,i) => n[0] - base[shade(i)]), line = split(busy), full = fs.filter((_,i) => busy[i] > line).map(n => n[1]), mid = split(full);
+    kinds = fs.map((n,i) => busy[i] <= line ? '' : n[1] > mid ? 'w' : 'b');
+  }
+  seen = {f, kinds};
+  if(!started){
+    const rows = c => { const at = kinds.map((k,i) => k === c ? i>>3 : -1).filter(n => n >= 0); return at.reduce((t,n) => t+n,0)/(at.length||1); };
+    near = $('near').value = rows('w') < rows('b') ? 'w' : 'b';
+  }
+  setup = {}; tool = null; guess(); $('setup').hidden = false; kit();
+  $('move').textContent = 'Is this right?'; $('status').textContent = 'Fix any wrong pieces, then say who moves next.';
+  speak('Check the pieces on the screen, then choose who moves next.');
+  $('board').scrollIntoView({block:'start'});
+}
+function guess(){ // work out which piece is where from the last known position and the colors seen
+  const from = started ? game : new Chess(), now = {}; setup = {};
+  seen.kinds.forEach((k,i) => { if(k) now['abcdefgh'[near === 'w' ? i%8 : 7-i%8] + (near === 'w' ? (i>>3)+1 : 8-(i>>3))] = k; });
+  for(const c of ['w','b']){
+    const mine = {}, home = c === 'w' ? '1' : '8', is = q => now[q+home] === c;
+    for(const q of from.SQUARES){ const p = from.get(q); if(p && p.color === c) mine[q] = p.type; }
+    if(mine['e'+home] === 'k' && !is('e')) for(const [r,k,t] of [['h','g','f'],['a','c','d']])
+      if(mine[r+home] === 'r' && !is(r) && is(k) && is(t)){ delete mine['e'+home]; delete mine[r+home]; mine[k+home] = 'k'; mine[t+home] = 'r'; break; }
+    const gone = [], fresh = [];
+    for(const q of from.SQUARES) if(now[q] === c){ if(mine[q]) setup[q] = {color:c,type:mine[q]}; else fresh.push(q); } else if(mine[q]) gone.push([q,mine[q]]);
+    // Cheapest way for the missing pieces to have reached the new squares.
+    const hop = ([a,t],b) => {
+      const dx = Math.abs(a.charCodeAt(0)-b.charCodeAt(0)), up = (b[1]-a[1])*(c === 'w' ? 1 : -1), dy = Math.abs(up), line = !dx || !dy, slant = dx === dy;
+      if(t === 'p') return up > 0 && dx <= up && b[1] > 1 && b[1] < 8 ? 1 + dx*.7 + (up > 2 ? .5 : 0) : 60;
+      if(t === 'n') return dx*dy === 2 ? 1 : 2.2;
+      if(t === 'b') return (dx+dy)%2 ? 60 : slant ? 1.1 : 2.2;
+      if(t === 'r') return line ? 1.5 : 2.6;
+      if(t === 'q') return line || slant ? 1.4 : 2.5;
+      return Math.max(dx,dy)*3 - 2;
+    };
+    let paths = new Map([[0,[0,[]]]]);
+    fresh.forEach(b => {
+      const more = new Map();
+      for(const [used,[n,list]] of paths) for(let j = -1; j < gone.length; j++){
+        if(j >= 0 && used>>j & 1) continue;
+        const key = j < 0 ? used : used | 1<<j, m = n + (j < 0 ? 80 : hop(gone[j], b));
+        if(!more.has(key) || more.get(key)[0] > m) more.set(key, [m, [...list, j < 0 ? 'p' : gone[j][1]]]);
+      }
+      paths = new Map([...more].sort((x,y) => x[1][0]-y[1][0]).slice(0,4000));
+    });
+    const king = gone.findIndex(g => g[1] === 'k'); let win = null;
+    for(const [used,[n,list]] of paths){ const m = n + (king >= 0 && !(used>>king & 1) ? 500 : 0); if(!win || m < win[0]) win = [m, list]; }
+    fresh.forEach((q,i) => { setup[q] = {color:c, type:win[1][i] === 'p' && (q[1] === '1' || q[1] === '8') ? 'q' : win[1][i]}; });
+  }
+  selected = null; last = started ? last : null; draw();
+}
+function kit(){
+  $('kit').innerHTML = '';
+  for(const t of ['wk','wq','wr','wb','wn','wp','','bk','bq','br','bb','bn','bp']){
+    const b = document.createElement('button'); b.className = (t ? t[0] : '') + (tool === t ? ' on' : '');
+    b.textContent = t ? glyph[t[1]] + '\uFE0E' : '\u2715'; b.setAttribute('aria-label', t ? side(t[0]) + ' ' + names[t[1]] : 'Empty square');
+    b.onclick = () => { tool = t; kit(); }; $('kit').append(b);
+  }
+}
+function closeSetup(){ setup = seen = tool = null; $('setup').hidden = true; }
+function join(turn){
+  const at = q => setup[q] && setup[q].color + setup[q].type; let fen = '', rights = '';
+  for(let k = 8; k > 0; k--){ let gap = 0; for(const f of 'abcdefgh'){ const p = setup[f+k]; if(!p) gap++; else { fen += (gap||'') + (p.color === 'w' ? p.type.toUpperCase() : p.type); gap = 0; } } fen += (gap||'') + (k > 1 ? '/' : ''); }
+  if(at('e1') === 'wk') rights += (at('h1') === 'wr' ? 'K' : '') + (at('a1') === 'wr' ? 'Q' : '');
+  if(at('e8') === 'bk') rights += (at('h8') === 'br' ? 'k' : '') + (at('a8') === 'br' ? 'q' : '');
+  const g = new Chess(), make = t => fen + ' ' + t + ' ' + (rights||'-') + ' - 0 1', all = Object.entries(setup), no = t => { $('status').textContent = t; speak(t); };
+  for(const c of ['w','b']) if(all.filter(([,p]) => p.color === c && p.type === 'k').length !== 1) return no(side(c) + ' needs exactly one king.');
+  if(all.some(([q,p]) => p.type === 'p' && /[18]/.test(q[1]))) return no('A pawn cannot be on the first or last row.');
+  if(g.load(make(turn === 'w' ? 'b' : 'w')) && g.in_check()) return no(side(turn === 'w' ? 'b' : 'w') + ' is in check, so it must be ' + side(turn === 'w' ? 'b' : 'w') + "'s move.");
+  if(!g.load(make(turn))) return no('That position does not work. Check the pieces.');
+  const f = seen.f; closeSetup(); game.load(make(turn)); started = true; last = selected = null; earlier = ''; lastFen = game.fen(); half = 0;
+  ref = f; refPos = position(game); looks = {}; looks = learn(features(f), refPos); prev = null; moved = touched = true; $('cam').classList.add('play');
+  $('move').textContent = 'Board synced'; speak('Board synced. ' + side(turn) + ' to move.'); draw(); status(); next();
+}
+$('goW').onclick = () => join('w'); $('goB').onclick = () => join('b');
+$('quit').onclick = () => { closeSetup(); $('move').textContent = started ? 'Sync cancelled' : 'Camera on'; draw(); status(); next(); };
+
 function watch(){
-  if(dragging) return;
+  if(dragging || setup) return;
   const f = grab();
   if(!started || !ref) return;
   if(lost){ prev = null; moved = true; still = 0; $('status').textContent = 'Looking for the board. Bring all four corners into view.'; return; }
@@ -545,6 +647,7 @@ function watch(){
   prev = f;
 }
 function cameraOff(text){
+  closeSetup();
   if(stream) stream.getTracks().forEach(t => t.stop());
   clearInterval(watcher); stream = null; ref = null; lost = false; $('cam').classList.remove('lost','play');
   if(lock){ lock.release().catch(() => {}); lock = null; }
