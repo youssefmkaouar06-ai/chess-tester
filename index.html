@@ -46,7 +46,7 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 <h1>Stockfish Board Tester</h1>
 <div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
 <div id="cam" hidden><video id="video" playsinline muted></video><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
-<p id="hint" hidden>The orange grid finds your board by itself. Red means it has not found it yet: get the whole board in the picture, or drag the corners. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check the board instead.</p>
+<p id="hint" hidden>The orange grid finds your board by itself. Red means it has not found it yet: get the whole board in the picture, or drag the corners. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check board instead.</p>
 <div class="row" id="camrow"><button class="btn" id="camera">Turn on camera</button><button class="btn" id="auto">Auto check: on</button></div>
 <div id="board"></div>
 <div id="setup" hidden><p>The camera sees colors, not piece types, so check my guess. To fix a square, pick a piece here, then tap the square.</p><div id="kit"></div><div class="row"><button class="btn main" id="goW">White moves next</button><button class="btn main" id="goB">Black moves next</button></div><div class="row"><button class="btn" id="quit">Cancel</button></div></div>
@@ -55,7 +55,8 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 <button class="btn" id="undo">Undo</button>
 </div>
 <div class="row">
-<button class="btn" id="check">Check the board</button>
+<button class="btn" id="check">I am thinking</button>
+<button class="btn" id="sync">Check board</button>
 <button class="btn" id="mic">Voice: off</button>
 </div>
 <div class="row">
@@ -156,7 +157,7 @@ function tap(s){
 
 function checkBoard(){
   if(setup) return;
-  if(!started) return stream ? sync() : speak('Turn on the camera, or start a new game.');
+  if(!started) return speak(stream ? 'Start a new game, or tap check board.' : 'Turn on the camera, or start a new game.');
   if(stream) return scan(true);
   cancel();
   const text = 'Board checked. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') +
@@ -181,6 +182,7 @@ $('undo').onclick = () => {
   $('move').textContent = 'Move undone'; draw(); status(); next();
 };
 $('check').onclick = checkBoard;
+$('sync').onclick = () => stream ? sync() : speak('Turn on the camera first.');
 $('far').onchange = () => { cancel(); selected = null; draw(); status(); next(); };
 $('near').onchange = () => { if(setup){ near = $('near').value; guess(); } else if(!started){ near = $('near').value; draw(); } else $('status').textContent = 'Start a new game to switch the closer color.'; };
 
@@ -605,8 +607,7 @@ async function scan(manual){
     const r = f && read(f);
     if(!r){
       $('status').textContent = f ? 'I could not read that. Check the grid lines up, or tap the move on the board below.' : 'I cannot see the whole board clearly. Bring all four corners into view.';
-      if(manual && f) setTimeout(sync, 0);
-      else if(manual) speak('I cannot see the whole board.');
+      if(manual) speak(f ? 'I could not read the move. Try check board.' : 'I cannot see the whole board.');
     } else if(r.kind === 'waiting'){
       if(r.clean){ ref = f; touched = false; }
       if(manual) speak('First play ' + side(last.color) + ' ' + words(last) + '.');
@@ -637,9 +638,9 @@ async function scan(manual){
 async function sync(){
   if(setup || !stream) return;
   cancel(); scanning = true; $('move').textContent = 'Reading the board...'; $('status').textContent = 'Keep your hands out of the picture.';
-  const p = photo(), here = p && locate(p); if(here){ corners = here; ref = null; lost = false; }
+  const keep = ref, p = photo(), here = p && locate(p); if(here){ corners = here; ref = null; lost = false; }
   const f = await steady(); scanning = false;
-  if(!f || !stream){ $('status').textContent = 'I cannot see the whole board clearly. Bring all four corners into view.'; speak('I cannot see the whole board.'); next(); return; }
+  if(!f || !stream){ if(stream) ref = keep; $('status').textContent = 'I cannot see the whole board clearly. Bring all four corners into view.'; speak('I cannot see the whole board.'); next(); return; }
   const fs = features(f); let kinds;
   if(started && Object.keys(looks).length === 6) kinds = judge(fs, looks).map(d => KINDS[d.indexOf(Math.min(...d))]);
   else {
@@ -649,7 +650,7 @@ async function sync(){
     const busy = fs.map((n,i) => n[0] - base[shade(i)]), line = split(busy), full = fs.filter((_,i) => busy[i] > line).map(n => n[1]), mid = split(full);
     kinds = fs.map((n,i) => busy[i] <= line ? '' : n[1] > mid ? 'w' : 'b');
   }
-  seen = {f, kinds};
+  seen = {f, kinds, keep};
   if(!started){
     const rows = c => { const at = kinds.map((k,i) => k === c ? i>>3 : -1).filter(n => n >= 0); return at.reduce((t,n) => t+n,0)/(at.length||1); };
     near = $('near').value = rows('w') < rows('b') ? 'w' : 'b';
@@ -727,13 +728,13 @@ function join(turn){
   $('move').textContent = 'Board synced'; speak('Board synced. ' + side(turn) + ' to move.'); draw(); status(); next();
 }
 $('goW').onclick = () => join('w'); $('goB').onclick = () => join('b');
-$('quit').onclick = () => { closeSetup(); $('move').textContent = started ? 'Sync cancelled' : 'Camera on'; draw(); status(); next(); };
+$('quit').onclick = () => { ref = seen.keep; moved = touched = true; closeSetup(); $('move').textContent = started ? 'Sync cancelled' : 'Camera on'; draw(); status(); next(); };
 
 function watch(){
   if(dragging) return;
   const f = grab();
   if(setup) return;
-  if(!started && !scanning) $('status').textContent = found ? 'Board found. Start a new game, or check the board if one is going.' : 'Looking for the board. Get all of it in the picture.';
+  if(!started && !scanning) $('status').textContent = found ? 'Board found. Start a new game, or tap Check board if one is going.' : 'Looking for the board. Get all of it in the picture.';
   if(!started || !ref) return;
   if(lost){ prev = null; moved = true; still = 0; $('status').textContent = 'Looking for the board. Bring all four corners into view.'; return; }
   if(!f || scanning || ++tick % 3) return;
@@ -781,7 +782,10 @@ else {
   recog = new Recognition(); recog.lang = 'en-US'; recog.continuous = true;
   recog.onresult = e => {
     for(let i = e.resultIndex; i < e.results.length; i++)
-      if(e.results[i].isFinal && /check (the )?board/i.test(e.results[i][0].transcript) && !speechSynthesis.speaking) checkBoard();
+      if(e.results[i].isFinal && !speechSynthesis.speaking){
+        const said = e.results[i][0].transcript;
+        if(/check (the )?board/i.test(said)) $('sync').click(); else if(/read (the |my )?move/i.test(said)) checkBoard();
+      }
   };
   recog.onerror = e => {
     if(['not-allowed','service-not-allowed','audio-capture'].includes(e.error)){ listening = false; micLabel('Voice: mic blocked'); }
