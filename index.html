@@ -24,12 +24,25 @@ label{font-size:13px;color:#b4c7bd}
 select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1px solid #47655a;background:#20352e;color:#eef3ee;font:inherit;padding:0 10px}
 .btn{cursor:pointer}.main{background:#f09a4a;color:#1b1b1b;border-color:#f09a4a;font-weight:700}
 #log{margin-top:12px;color:#b4c7bd;font-size:14px;overflow-wrap:anywhere}
+#cam{position:relative;margin-bottom:10px;border-radius:8px;overflow:hidden;background:#000}
+#cam[hidden]{display:none}
+#video{display:block;width:100%}
+#grid{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#grid path{fill:none;stroke:#f09a4a;stroke-width:1.5;vector-effect:non-scaling-stroke}
+#cam.lost #grid path{stroke:#ff5b5b;stroke-dasharray:5}
+#cam.play .pin{opacity:.35}
+.pin{position:absolute;width:48px;height:48px;margin:-24px 0 0 -24px;border-radius:50%;border:3px solid #f09a4a;background:#0003;color:#fff;font:700 11px/1.1 system-ui;display:flex;align-items:flex-end;justify-content:center;text-align:center;text-shadow:0 0 3px #000,0 0 3px #000;touch-action:none;cursor:grab}
+#camrow{margin:0 0 10px}
+#hint{font-size:14px;color:#b4c7bd;margin:0 0 10px}
 </style>
 </head>
 <body>
 <main>
 <h1>Stockfish Board Tester</h1>
 <div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
+<div id="cam" hidden><video id="video" playsinline muted></video><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
+<p id="hint" hidden>Drag the corners until the orange grid sits on your board. "Near" is the side closest to you. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view.</p>
+<div class="row" id="camrow"><button class="btn" id="camera">Turn on camera</button><button class="btn" id="auto">Auto check: on</button></div>
 <div id="board"></div>
 <div class="row">
 <button class="btn main" id="new">Start new game</button>
@@ -55,9 +68,9 @@ const game = new Chess();
 let started = false, near = 'w', selected = null, last = null;
 let engine = null, ready = false, searching = false, stale = 0, timer = null;
 
-function speak(text){
+function speak(text, queue){
   if(!('speechSynthesis' in window)) return;
-  speechSynthesis.cancel();
+  if(!queue) speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'en-US';
   speechSynthesis.speak(u);
@@ -102,7 +115,7 @@ function played(m){
   last = m; selected = null;
   const text = side(m.color) + ' ' + words(m) + '. ' + (ending() || (game.in_check() ? 'Check.' : ''));
   $('move').textContent = side(m.color) + ': ' + m.san;
-  speak(text); draw(); status(); next();
+  speak(text, true); draw(); status(); next();
 }
 function next(){
   clearTimeout(timer);
@@ -130,9 +143,10 @@ function tap(s){
   selected = p && p.color === game.turn() && s !== selected ? s : null;
   draw();
 }
-// In step 2, the camera scan goes here. For now this re-reads the on-screen board.
+
 function checkBoard(){
   if(!started) return speak('Start a game first.');
+  if(stream) return scan(true);
   cancel();
   const text = 'Board checked. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') +
     (ending() || side(game.turn()) + ' to move.');
@@ -140,8 +154,10 @@ function checkBoard(){
   speak(text); draw(); status(); next();
 }
 
-$('new').onclick = () => {
-  cancel(); near = $('near').value; game.reset(); started = true; last = selected = null;
+$('new').onclick = async () => {
+  cancel(); started = false;
+  if(stream && !await cameraStart()) return;
+  near = $('near').value; game.reset(); started = true; last = selected = null;
   $('move').textContent = 'Stockfish is ' + side(near);
   speak('New game. Stockfish is ' + side(near) + '.');
   draw(); status(); next();
@@ -156,6 +172,348 @@ $('undo').onclick = () => {
 $('check').onclick = checkBoard;
 $('far').onchange = () => { cancel(); selected = null; draw(); status(); next(); };
 $('near').onchange = () => { if(!started){ near = $('near').value; draw(); } else $('status').textContent = 'Start a new game to switch the closer color.'; };
+
+// ---- Camera ----
+// The board is flattened to an 8x8 grid and compared with the last confirmed photo.
+// The legal move that best explains which squares changed is the one that was played.
+const CELL = 16, SIZE = CELL * 8;
+const shot = document.createElement('canvas'), ctx = shot.getContext('2d', {willReadFrequently:true});
+let stream = null, watcher = null, auto = true, lock = null, scanning = false;
+let ref = null, refPos = null, prev = null, moved = false, still = 0;
+let touched = false, lost = false, dragging = false, tick = 0, retry = 0, lastSearch = 0;
+let corners = [[20,85],[80,85],[75,20],[25,20]]; // near left, near right, far right, far left (percent)
+try{ const c = JSON.parse(localStorage.getItem('corners')); if(Array.isArray(c) && c.length === 4 && c.flat().every(Number.isFinite)) corners = c; }catch(_){}
+const wait = ms => new Promise(f => setTimeout(f, ms));
+
+// Maps board coordinates (0..1 across, 0..1 away from you) to picture percent.
+function mapper(q = corners){
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = q;
+  const dx1 = x1-x2, dx2 = x3-x2, sx = x0-x1+x2-x3, dy1 = y1-y2, dy2 = y3-y2, sy = y0-y1+y2-y3;
+  const det = dx1*dy2 - dx2*dy1 || 1e-6, g = (sx*dy2 - dx2*sy)/det, h = (dx1*sy - sx*dy1)/det;
+  const a = x1-x0+g*x1, b = x3-x0+h*x3, d = y1-y0+g*y1, e = y3-y0+h*y3;
+  return (u,v) => { const w = g*u + h*v + 1; return [(a*u+b*v+x0)/w, (d*u+e*v+y0)/w]; };
+}
+function drawGrid(){
+  const at = mapper(), pt = (u,v) => at(u,v).map(n => n.toFixed(2)).join(' ');
+  let d = '';
+  for(let i = 0; i <= 8; i++) d += 'M' + pt(i/8,0) + 'L' + pt(i/8,1) + 'M' + pt(0,i/8) + 'L' + pt(1,i/8);
+  $('grid').firstElementChild.setAttribute('d', d);
+  document.querySelectorAll('.pin').forEach((p,i) => { p.style.left = corners[i][0] + '%'; p.style.top = corners[i][1] + '%'; });
+}
+['near left','near right','far right','far left'].forEach((name,i) => {
+  const p = document.createElement('div'); p.className = 'pin'; p.textContent = name;
+  p.onpointerdown = e => { e.preventDefault(); p.setPointerCapture(e.pointerId); dragging = true; };
+  p.onpointermove = e => {
+    if(!p.hasPointerCapture(e.pointerId)) return;
+    const b = $('cam').getBoundingClientRect(), lim = n => Math.max(0, Math.min(100, n));
+    corners[i] = [lim((e.clientX-b.left)/b.width*100), lim((e.clientY-b.top)/b.height*100)];
+    drawGrid();
+  };
+  p.onpointerup = p.onpointercancel = () => { dragging = false; lost = false; prev = null; try{ localStorage.setItem('corners', JSON.stringify(corners)); }catch(_){} };
+  $('cam').append(p);
+});
+
+function photo(){
+  const v = $('video'); if(!v.videoWidth) return null;
+  const W = 800, H = Math.round(800 * v.videoHeight / v.videoWidth);
+  if(shot.width !== W || shot.height !== H){ shot.width = W; shot.height = H; }
+  ctx.drawImage(v, 0, 0, W, H);
+  return {W, H, px:ctx.getImageData(0, 0, W, H).data};
+}
+function flatten({W,H,px}){
+  const out = new Float32Array(SIZE*SIZE*3), at = mapper();
+  for(let y = 0; y < SIZE; y++) for(let x = 0; x < SIZE; x++) for(let k = 0; k < 4; k++){
+    const [a,b] = at((x + .25 + (k&1)*.5)/SIZE, (y + .25 + (k>>1)*.5)/SIZE);
+    const X = Math.max(0, Math.min(W-1, a*W/100|0)), Y = Math.max(0, Math.min(H-1, b*H/100|0));
+    for(let c = 0; c < 3; c++) out[(y*SIZE+x)*3+c] += px[(Y*W+X)*4+c]/4;
+  }
+  return out;
+}
+const grey = ({W,H,px}, x, y) => {
+  const X = x*W/100|0, Y = y*H/100|0; if(X < 0 || Y < 0 || X >= W || Y >= H) return 128;
+  const i = (Y*W+X)*4; return px[i]*.3 + px[i+1]*.59 + px[i+2]*.11;
+};
+// Least squares: board points [u,v] to picture points [x,y]. Returns the four board corners.
+function fit(pts){
+  const M = Array.from({length:8}, () => new Float64Array(9));
+  for(const [u,v,X,Y] of pts){
+    const x = X/100, y = Y/100;
+    for(const [row,t] of [[[u,v,1,0,0,0,-u*x,-v*x],x],[[0,0,0,u,v,1,-u*y,-v*y],y]])
+      for(let i = 0; i < 8; i++){ for(let j = 0; j < 8; j++) M[i][j] += row[i]*row[j]; M[i][8] += row[i]*t; }
+  }
+  for(let i = 0; i < 8; i++){
+    let p = i; for(let k = i+1; k < 8; k++) if(Math.abs(M[k][i]) > Math.abs(M[p][i])) p = k;
+    [M[i],M[p]] = [M[p],M[i]]; if(Math.abs(M[i][i]) < 1e-12) return null;
+    for(let k = 0; k < 8; k++) if(k !== i){ const f = M[k][i]/M[i][i]; for(let j = i; j < 9; j++) M[k][j] -= f*M[i][j]; }
+  }
+  const h = M.map((m,i) => m[8]/m[i]);
+  return [[0,0],[1,0],[1,1],[0,1]].map(([u,v]) => { const w = h[6]*u+h[7]*v+1; return [(h[0]*u+h[1]*v+h[2])/w*100, (h[3]*u+h[4]*v+h[5])/w*100]; });
+}
+function sane(q){
+  let area = 0;
+  for(let i = 0; i < 4; i++){
+    const [a,b,c] = [q[i],q[(i+1)%4],q[(i+2)%4]];
+    if((b[0]-a[0])*(c[1]-b[1]) - (b[1]-a[1])*(c[0]-b[0]) >= 0) return false;
+    area -= (a[0]*b[1]-b[0]*a[1])/2;
+  }
+  return area > 300;
+}
+// Finds the points where four squares meet and moves the grid onto them.
+function snap(f, q){
+  for(let round = 0; round < 3; round++){
+    const at = mapper(q), g = new Float32Array(SIZE*SIZE), pts = [];
+    for(let y = 0; y < SIZE; y++) for(let x = 0; x < SIZE; x++){ const [a,b] = at((x+.5)/SIZE, (y+.5)/SIZE); g[y*SIZE+x] = grey(f, a, b); }
+    const R = round ? 4 : 6;
+    for(let b = 1; b < 8; b++) for(let a = 1; a < 8; a++){
+      const sign = (a+b)%2 ? 1 : -1, score = (ox,oy) => { // the near left square is always dark
+        let t = 0, m = 0, sq = 0;
+        for(let y = -5; y < 5; y++) for(let x = -5; x < 5; x++){
+          const n = g[(b*CELL+oy+y)*SIZE + a*CELL+ox+x]; m += n; sq += n*n; t += (x < 0) === (y < 0) ? n : -n;
+        }
+        return sign*t / Math.sqrt(Math.max(1, sq - m*m/100)*100 + 4e4);
+      };
+      let best = 0, bx = 0, by = 0;
+      for(let y = -R; y <= R; y++) for(let x = -R; x <= R; x++){ const n = score(x,y); if(n > best){ best = n; bx = x; by = y; } }
+      if(best < .6 || Math.abs(bx) === R || Math.abs(by) === R) continue;
+      const peak = (l,r) => (l-r)/(2*(l+r-2*best) || 1);
+      const u = (a*CELL + bx + peak(score(bx-1,by), score(bx+1,by)))/SIZE, v = (b*CELL + by + peak(score(bx,by-1), score(bx,by+1)))/SIZE;
+      pts.push([a/8, b/8, ...at(u,v), u, v]);
+    }
+    let use = pts;
+    for(let k = 0; k < 4; k++){
+      if(use.length < 10 || new Set(use.map(p => p[0])).size < 3 || new Set(use.map(p => p[1])).size < 3) return null;
+      const n = fit(use); if(!n || !sane(n)) return null;
+      const to = mapper(n), miss = use.map(p => { const [x,y] = to(p[0],p[1]); return Math.hypot(x-p[2], y-p[3]); });
+      const limit = Math.max(.35, 2.5*median(miss));
+      if(k === 3 || miss.every(m => m <= limit)){ q = n; break; }
+      use = use.filter((_,i) => miss[i] <= limit);
+    }
+  }
+  return q;
+}
+// Similarity to the last confirmed picture, which also rejects a grid that is off by whole squares.
+const LOW = 24;
+function thumb(a){
+  const out = new Float32Array(LOW*LOW);
+  for(let y = 0; y < LOW; y++) for(let x = 0; x < LOW; x++){
+    const p = (((y+.5)*SIZE/LOW|0)*SIZE + ((x+.5)*SIZE/LOW|0))*3;
+    for(const o of [0,3,-3,SIZE*3,-SIZE*3]) out[y*LOW+x] += (a[p+o]*.3 + a[p+o+1]*.59 + a[p+o+2]*.11)/5;
+  }
+  return out;
+}
+function alike(a, b){
+  let x = 0, y = 0, xx = 0, yy = 0, xy = 0; const n = a.length;
+  for(let i = 0; i < n; i++){ x += a[i]; y += b[i]; xx += a[i]*a[i]; yy += b[i]*b[i]; xy += a[i]*b[i]; }
+  return (n*xy - x*y)/Math.sqrt(Math.max(1,(n*xx-x*x)*(n*yy-y*y)));
+}
+function sample(f, q){
+  const at = mapper(q), out = new Float32Array(LOW*LOW);
+  for(let y = 0; y < LOW; y++) for(let x = 0; x < LOW; x++) out[y*LOW+x] = grey(f, ...at((x+.5)/LOW, (y+.5)/LOW));
+  return out;
+}
+function settle(f, q, goal){ // the pattern repeats, so try the grid moved over by whole squares too
+  let best = alike(sample(f,q), goal);
+  for(let again = 0; again < 3; again++){
+    const at = mapper(q); let next = null;
+    for(let j = -2; j <= 2; j++) for(let i = -2; i <= 2; i++){
+      if((i+j)%2 || (!i && !j)) continue;
+      const n = [[0,0],[1,0],[1,1],[0,1]].map(([u,v]) => at(u+i/8, v+j/8));
+      if(!sane(n)) continue;
+      const a = alike(sample(f,n), goal); if(a > best + .02){ best = a; next = n; }
+    }
+    if(!next) break;
+    q = snap(f, next) || next;
+  }
+  return [q, best];
+}
+function search(f, goal){ // after a big jump, look around the last known place
+  const base = mapper(), k = f.H/f.W, pts = [], buf = new Float32Array(LOW*LOW), found = [];
+  const cx = corners.reduce((t,c) => t+c[0],0)/4, cy = corners.reduce((t,c) => t+c[1],0)/4;
+  for(let y = 0; y < LOW; y++) for(let x = 0; x < LOW; x++){ const [a,b] = base((x+.5)/LOW, (y+.5)/LOW); pts.push(a-cx, (b-cy)*k); }
+  const step = Math.max(1.5, Math.sqrt(Math.abs((corners[1][0]-corners[0][0])*(corners[3][1]-corners[0][1])*k))/8*.35);
+  for(const zoom of [.85,1,1.18]) for(const turn of [-.2,-.1,0,.1,.2]){
+    const c = Math.cos(turn)*zoom, s = Math.sin(turn)*zoom;
+    for(let dy = -10; dy <= 10; dy++) for(let dx = -10; dx <= 10; dx++){
+      const X = cx+dx*step, Y = cy+dy*step/k;
+      for(let i = 0; i < buf.length; i++){ const a = pts[i*2], b = pts[i*2+1]; buf[i] = grey(f, X+a*c-b*s, Y+(a*s+b*c)/k); }
+      found.push([alike(buf, goal), X, Y, c, s]);
+    }
+  }
+  found.sort((a,b) => b[0]-a[0]);
+  let win = null, top = .5;
+  for(const [,X,Y,c,s] of found.slice(0,5)){
+    const q = snap(f, corners.map(([x,y]) => { const a = x-cx, b = (y-cy)*k; return [X+a*c-b*s, Y+(a*s+b*c)/k]; }));
+    if(!q) continue;
+    const [n, a] = settle(f, q, goal); if(a > top){ top = a; win = n; }
+  }
+  return win;
+}
+function grab(){ // follow the board, then return its flattened picture
+  const f = photo(); if(!f || dragging) return null;
+  const goal = ref && thumb(ref);
+  let q = lost ? null : snap(f, corners);
+  if(q && goal){ const [n, a] = settle(f, q, goal); q = a < .35 ? null : n; }
+  if(!q && goal && Date.now() - lastSearch > 350){ q = search(f, goal); lastSearch = Date.now(); }
+  if(q) corners = q;
+  else if(ref){ lost = touched = true; $('cam').classList.add('lost'); return null; }
+  lost = false; $('cam').classList.remove('lost'); drawGrid();
+  // Squares outside the picture cannot be read.
+  return !ref || corners.every(c => c.every(n => n > -2 && n < 102)) ? flatten(f) : null;
+}
+function median(list){ return [...list].sort((a,b) => a-b)[list.length>>1]; }
+function changes(a, b){ // how much each square changed, 0..1
+  const gain = [0,1,2].map(c => {
+    const r = []; for(let i = c; i < a.length; i += 39) r.push((a[i]+8)/(b[i]+8));
+    return Math.max(.5, Math.min(2, median(r)));
+  });
+  const d = [];
+  for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++){
+    let best = 1e9; // small shifts allow for a slightly bumped phone
+    for(let sy = -1; sy <= 1; sy++) for(let sx = -1; sx <= 1; sx++){
+      let t = 0;
+      for(let y = 3; y < 13; y++) for(let x = 3; x < 13; x++){
+        const p = ((j*CELL+y)*SIZE + i*CELL+x)*3, q = p + (sy*SIZE+sx)*3;
+        for(let c = 0; c < 3; c++) t += Math.abs(a[p+c] - b[q+c]*gain[c]);
+      }
+      best = Math.min(best, t/300);
+    }
+    d.push(best);
+  }
+  // Judge each square against similar ones: same shade, and empty, white or black before the move.
+  const all = median(d), kind = i => (i + (i>>3))%2 + (refPos[i][0]||'');
+  return d.map((n,i) => {
+    const like = d.filter((_,k) => kind(k) === kind(i)), noise = like.length > 3 ? median(like) : all*1.5;
+    return Math.max(0, Math.min(1, (n - noise*1.3 - 1)/5));
+  });
+}
+function position(g){ // same order as the picture: near row first, left to right
+  const out = [];
+  for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++){
+    const p = g.get('abcdefgh'[near === 'w' ? i : 7-i] + (near === 'w' ? j+1 : 8-j));
+    out.push(p ? p.color + p.type : '');
+  }
+  return out;
+}
+function cost(ch, pos){
+  let t = 0;
+  for(let i = 0; i < 64; i++){
+    if(pos[i] === refPos[i]) t += ch[i];
+    else if((pos[i][0]||'') !== (refPos[i][0]||'')) t += 1 - ch[i];
+  }
+  return t;
+}
+function read(frame){
+  const ch = changes(ref, frame), now = position(game), list = [{kind:'same', pos:now}];
+  if(now.join() !== refPos.join()) list.push({kind:'waiting', pos:refPos});
+  if(!engineTurn() && !ending()) for(const m of game.moves({verbose:true})){
+    if(m.promotion && m.promotion !== 'q') continue;
+    const g = new Chess(game.fen()); g.move(m); list.push({kind:'move', move:m, pos:position(g)});
+  }
+  for(const o of list) o.cost = cost(ch, o.pos);
+  list.sort((a,b) => a.cost - b.cost);
+  // Accept only a clear winner: every square that should have changed did, and little else moved.
+  const top = list[0];
+  let weakest = 1, stray = 0, worst = 0;
+  top.pos.forEach((p,i) => {
+    if((p[0]||'') !== (refPos[i][0]||'')) weakest = Math.min(weakest, ch[i]);
+    else if(p === refPos[i]){ worst = Math.max(worst, ch[i]); if(ch[i] > .9) stray++; }
+  });
+  if(top.cost > 8 || weakest < .4 || stray > 1 || (list[1] && list[1].cost - top.cost < .7)) return null;
+  if(top.kind !== 'move' && worst > .6) return null;
+  top.clean = worst < .3;
+  return top;
+}
+function motion(a, b){ // squares that changed a lot between two pictures: a hand is in the way
+  let n = 0;
+  for(let j = 0; j < 8; j++) for(let i = 0; i < 8; i++){
+    let t = 0;
+    for(let y = 2; y < 14; y += 2) for(let x = 2; x < 14; x += 2){ const p = ((j*CELL+y)*SIZE + i*CELL+x)*3; t += Math.abs(a[p]-b[p]) + Math.abs(a[p+1]-b[p+1]) + Math.abs(a[p+2]-b[p+2]); }
+    if(t/108 > 16) n++;
+  }
+  return n;
+}
+async function steady(){ // wait for hands to leave the picture
+  let a = grab(), ok = 0;
+  for(let i = 0; i < 12 && ok < 2; i++){ await wait(250); const b = grab(); ok = a && b && motion(a,b) < 3 ? ok+1 : 0; a = b; }
+  return ok >= 2 ? a : null;
+}
+async function cameraStart(){
+  $('move').textContent = 'Hold still...'; $('status').textContent = 'Taking the starting picture.';
+  ref = null; lost = false;
+  const f = await steady();
+  if(!f){ $('move').textContent = 'No clear picture'; $('status').textContent = 'Keep the whole board in view with no hands over it, then start again.'; speak('I need a clear view of the board. Start again.'); return false; }
+  const light = rows => { let t = 0, n = 0; for(const j of rows) for(let y = 4; y < 12; y++) for(let x = 0; x < SIZE; x++){ if(x%CELL < 5 || x%CELL > 10) continue; const p = ((j*CELL+y)*SIZE+x)*3; t += f[p]+f[p+1]+f[p+2]; n += 3; } return t/n; };
+  const gap = light([0,1]) - light([6,7]);
+  if(Math.abs(gap) > 8) $('near').value = gap > 0 ? 'w' : 'b';
+  near = $('near').value; game.reset(); ref = f; refPos = position(game); prev = null; moved = touched = false; $('cam').classList.add('play');
+  return true;
+}
+async function scan(manual){
+  if(scanning) return;
+  if(engineTurn() && $('far').value === 'me'){ if(manual) speak('Stockfish is still choosing.'); else moved = true; return; }
+  scanning = true;
+  const fen = game.fen();
+  try{
+    const f = await steady();
+    if(!started || !stream || fen !== game.fen()) return;
+    const r = f && read(f);
+    if(!r){
+      $('status').textContent = f ? 'I could not read that. Check the grid lines up, or tap the move on the board below.' : 'I cannot see the whole board clearly. Bring all four corners into view.';
+      if(manual) speak(f ? 'I could not read the board.' : 'I cannot see the whole board.');
+    } else if(r.kind === 'waiting'){
+      if(r.clean){ ref = f; touched = false; }
+      if(manual) speak('First play ' + side(last.color) + ' ' + words(last) + '.');
+      $('status').textContent = 'Play ' + side(last.color) + ' ' + last.san + ' on your board first.';
+    } else {
+      if(r.kind === 'move' || r.clean || r.pos.join() !== refPos.join()){ ref = f; refPos = r.pos; touched = false; }
+      if(r.kind === 'move') played(game.move({from:r.move.from,to:r.move.to,promotion:'q'}));
+      else {
+        status();
+        if(manual) speak('The board matches. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') + (ending() || side(game.turn()) + ' to move.'));
+      }
+    }
+  } finally { scanning = false; }
+}
+function watch(){
+  if(dragging) return;
+  const f = grab();
+  if(!started || !ref) return;
+  if(lost){ prev = null; moved = true; still = 0; $('status').textContent = 'Looking for the board. Bring all four corners into view.'; return; }
+  if(!f || scanning || ++tick % 3) return;
+  if(prev){
+    if(motion(prev, f) >= 3){ moved = touched = true; still = 0; }
+    else if(moved){ if(++still >= 2){ moved = false; still = retry = 0; if(auto && $('far').value === 'me') scan(false); else status(); } }
+    else if(!touched) ref = f; // nobody touched the board, so keep up with the new angle and light
+    else if(auto && $('far').value === 'me' && ++retry % 5 === 0) scan(false);
+  }
+  prev = f;
+}
+function cameraOff(text){
+  if(stream) stream.getTracks().forEach(t => t.stop());
+  clearInterval(watcher); stream = null; ref = null; lost = false; $('cam').classList.remove('lost','play');
+  if(lock){ lock.release().catch(() => {}); lock = null; }
+  $('cam').hidden = $('hint').hidden = true; $('camera').textContent = 'Turn on camera';
+  if(text) $('status').textContent = text;
+}
+async function awake(){ try{ if(stream && navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); }catch(_){} }
+document.addEventListener('visibilitychange', () => { if(!document.hidden) awake(); });
+$('camera').onclick = async () => {
+  if(stream) return cameraOff('Camera off. Tap moves on the board.');
+  if(!navigator.mediaDevices){ $('status').textContent = 'Open this page in Chrome using its https link to use the camera.'; return; }
+  try{
+    const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:960}},audio:false});
+    stream = s; s.getVideoTracks()[0].onended = () => { if(stream === s) cameraOff('The camera stopped. Turn it on again.'); };
+    $('video').srcObject = s; await $('video').play();
+    $('cam').hidden = $('hint').hidden = false; $('camera').textContent = 'Turn off camera';
+    cancel(); started = false; game.reset(); last = selected = null; draw(); drawGrid();
+    $('move').textContent = 'Camera on'; $('status').textContent = 'Line up the grid, then start a new game.';
+    watcher = setInterval(watch, 120); awake();
+  }catch(e){
+    cameraOff(e.name === 'NotAllowedError' ? 'Camera blocked. Tap the icon beside the web address, open Permissions, allow Camera, then reload.' :
+      e.name === 'NotFoundError' ? 'No camera found on this device.' : 'The camera could not start. Close other apps using it and try again.');
+  }
+};
+$('auto').onclick = () => { auto = !auto; $('auto').textContent = 'Auto check: ' + (auto ? 'on' : 'off'); };
 
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recog = null, listening = false;
