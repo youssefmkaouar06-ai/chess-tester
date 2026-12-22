@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stockfish Board Tester</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#14211d;color:#eef3ee;font:16px/1.4 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:14px}
+h1{font-size:18px;margin:0 0 10px}
+#say{background:#20352e;border-radius:10px;padding:12px 14px;margin-bottom:12px;min-height:76px}
+#move{font-size:24px;font-weight:700}
+#status{color:#b4c7bd;font-size:14px}
+#board{display:grid;grid-template:repeat(8,minmax(0,1fr))/repeat(8,minmax(0,1fr));width:100%;aspect-ratio:1;border-radius:6px;overflow:hidden}
+.sq{border:0;padding:0;margin:0;min-width:0;min-height:0;font-size:min(10.5vw,52px);line-height:1;display:flex;align-items:center;justify-content:center;font-family:"Noto Sans Symbols 2","Segoe UI Symbol","DejaVu Sans",sans-serif;cursor:pointer}
+.l{background:#dfe5d3}.d{background:#6f947f}
+.last{background:#e3c65b}.sel{background:#f09a4a}
+.can{box-shadow:inset 0 0 0 4px #f09a4a}
+.w{color:#fff;-webkit-text-stroke:1.2px #1b1b1b}.b{color:#1b1b1b}
+.row{display:flex;gap:8px;margin-top:10px}
+.row>*{flex:1}
+label{font-size:13px;color:#b4c7bd}
+select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1px solid #47655a;background:#20352e;color:#eef3ee;font:inherit;padding:0 10px}
+.btn{cursor:pointer}.main{background:#f09a4a;color:#1b1b1b;border-color:#f09a4a;font-weight:700}
+#log{margin-top:12px;color:#b4c7bd;font-size:14px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Stockfish Board Tester</h1>
+<div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
+<div id="board"></div>
+<div class="row">
+<button class="btn main" id="new">Start new game</button>
+<button class="btn" id="undo">Undo</button>
+</div>
+<div class="row">
+<button class="btn" id="check">Check the board</button>
+<button class="btn" id="mic">Voice: off</button>
+</div>
+<div class="row">
+<label>Closer color (Stockfish)<select id="near"><option value="w">White</option><option value="b">Black</option></select></label>
+<label>Far side<select id="far"><option value="me">I move it</option><option value="sf">Stockfish too</option></select></label>
+</div>
+<div class="row"><label>Stockfish strength<select id="level"><option value="0">Beginner</option><option value="5">Casual</option><option value="10">Strong</option><option value="20" selected>Maximum</option></select></label></div>
+<div id="log"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const names = {p:'pawn',n:'knight',b:'bishop',r:'rook',q:'queen',k:'king'};
+const glyph = {k:'\u265A',q:'\u265B',r:'\u265C',b:'\u265D',n:'\u265E',p:'\u265F'};
+const game = new Chess();
+let started = false, near = 'w', selected = null, last = null;
+let engine = null, ready = false, searching = false, stale = 0, timer = null;
+
+function speak(text){
+  if(!('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-US';
+  speechSynthesis.speak(u);
+}
+const side = c => c === 'w' ? 'White' : 'Black';
+function words(m){
+  if(m.flags.includes('k')) return 'castles kingside';
+  if(m.flags.includes('q')) return 'castles queenside';
+  return names[m.piece] + (m.captured ? ' takes ' + names[m.captured] + ' on ' : ' to ') + m.to +
+    (m.promotion ? ', promotes to ' + names[m.promotion] : '');
+}
+function ending(){
+  if(game.in_checkmate()) return 'Checkmate. ' + side(game.turn() === 'w' ? 'b' : 'w') + ' wins.';
+  if(game.in_stalemate()) return 'Stalemate.';
+  if(game.in_draw() || game.in_threefold_repetition()) return 'Draw.';
+  return '';
+}
+const engineTurn = () => started && !ending() && (game.turn() === near || $('far').value === 'sf');
+
+function draw(){
+  const board = $('board'); board.innerHTML = '';
+  const targets = selected ? game.moves({square:selected,verbose:true}).map(m => m.to) : [];
+  for(let r = 0; r < 8; r++) for(let c = 0; c < 8; c++){
+    const file = near === 'w' ? c : 7 - c, rank = near === 'w' ? 8 - r : r + 1;
+    const s = 'abcdefgh'[file] + rank, p = game.get(s), b = document.createElement('button');
+    b.className = 'sq ' + ((file + rank) % 2 ? 'd' : 'l') +
+      (last && (s === last.from || s === last.to) ? ' last' : '') +
+      (s === selected ? ' sel' : '') + (targets.includes(s) ? ' can' : '') + (p ? ' ' + p.color : '');
+    b.dataset.square = s;
+    b.setAttribute('aria-label', s + (p ? ' ' + side(p.color) + ' ' + names[p.type] : ' empty'));
+    if(p) b.textContent = glyph[p.type] + '\uFE0E';
+    b.onclick = () => tap(s);
+    board.append(b);
+  }
+  $('log').textContent = game.pgn({max_width:0}) || 'No moves yet.';
+}
+function status(){
+  $('status').textContent = !ready ? 'Loading Stockfish...' : !started ? 'Pick the closer color, then start.' :
+    ending() || (engineTurn() ? 'Stockfish is choosing for ' + side(game.turn()) + '...' : 'Your move for ' + side(game.turn()) + ' (far side).');
+}
+function played(m){
+  last = m; selected = null;
+  const text = side(m.color) + ' ' + words(m) + '. ' + (ending() || (game.in_check() ? 'Check.' : ''));
+  $('move').textContent = side(m.color) + ': ' + m.san;
+  speak(text); draw(); status(); next();
+}
+function next(){
+  clearTimeout(timer);
+  if(!ready || searching || !engineTurn()) return;
+  // Leave time for each spoken move when Stockfish plays both sides.
+  timer = setTimeout(() => {
+    if(searching || !engineTurn()) return;
+    searching = true;
+    engine.postMessage('setoption name Skill Level value ' + $('level').value);
+    engine.postMessage('position fen ' + game.fen());
+    engine.postMessage('go movetime 800');
+  }, $('far').value === 'sf' ? 1800 : 300);
+}
+function cancel(){
+  clearTimeout(timer);
+  if(searching){ stale++; searching = false; engine.postMessage('stop'); }
+}
+function tap(s){
+  if(!started || engineTurn() || ending()) return;
+  const p = game.get(s);
+  if(selected){
+    const m = game.move({from:selected,to:s,promotion:'q'});
+    if(m) return played(m);
+  }
+  selected = p && p.color === game.turn() && s !== selected ? s : null;
+  draw();
+}
+// In step 2, the camera scan goes here. For now this re-reads the on-screen board.
+function checkBoard(){
+  if(!started) return speak('Start a game first.');
+  cancel();
+  const text = 'Board checked. ' + (last ? 'Last move, ' + side(last.color) + ' ' + words(last) + '. ' : '') +
+    (ending() || side(game.turn()) + ' to move.');
+  $('move').textContent = 'Board checked';
+  speak(text); draw(); status(); next();
+}
+
+$('new').onclick = () => {
+  cancel(); near = $('near').value; game.reset(); started = true; last = selected = null;
+  $('move').textContent = 'Stockfish is ' + side(near);
+  speak('New game. Stockfish is ' + side(near) + '.');
+  draw(); status(); next();
+};
+$('undo').onclick = () => {
+  if(!started) return;
+  cancel(); game.undo();
+  if($('far').value === 'me') while(game.turn() === near && game.history().length) game.undo();
+  last = game.history({verbose:true}).pop() || null; selected = null;
+  $('move').textContent = 'Move undone'; draw(); status(); next();
+};
+$('check').onclick = checkBoard;
+$('far').onchange = () => { cancel(); selected = null; draw(); status(); next(); };
+$('near').onchange = () => { if(!started){ near = $('near').value; draw(); } else $('status').textContent = 'Start a new game to switch the closer color.'; };
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recog = null, listening = false;
+function micLabel(t){ $('mic').textContent = t; }
+if(!Recognition){ micLabel('Voice: use Chrome'); $('mic').disabled = true; }
+else {
+  recog = new Recognition(); recog.lang = 'en-US'; recog.continuous = true;
+  recog.onresult = e => {
+    for(let i = e.resultIndex; i < e.results.length; i++)
+      if(e.results[i].isFinal && /check (the )?board/i.test(e.results[i][0].transcript) && !speechSynthesis.speaking) checkBoard();
+  };
+  recog.onerror = e => {
+    if(['not-allowed','service-not-allowed','audio-capture'].includes(e.error)){ listening = false; micLabel('Voice: mic blocked'); }
+  };
+  recog.onend = () => { if(listening) setTimeout(() => { if(listening) try{ recog.start(); }catch(_){} }, 300); };
+  $('mic').onclick = () => {
+    listening = !listening; micLabel('Voice: ' + (listening ? 'on' : 'off'));
+    try{ listening ? recog.start() : recog.stop(); }catch(_){}
+  };
+}
+
+try{
+  const src = "importScripts('https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js')";
+  engine = new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+  engine.onerror = () => { $('status').textContent = 'Stockfish could not load. Check your connection and reload.'; };
+  engine.onmessage = e => {
+    const line = String(e.data);
+    if(line === 'uciok') engine.postMessage('isready');
+    if(line === 'readyok'){ ready = true; status(); next(); }
+    if(line.startsWith('bestmove')){
+      if(stale){ stale--; return; }
+      searching = false;
+      const u = line.split(' ')[1];
+      const m = game.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]});
+      if(m) played(m);
+    }
+  };
+  engine.postMessage('uci');
+}catch(_){ $('status').textContent = 'This browser blocked Stockfish.'; }
+draw();
+</script>
+</body>
+</html>
