@@ -49,4 +49,4 @@ jobs:
           api-level: 34
           target: google_apis
           arch: x86_64
-          script: gradle -p glasses-app :app:connectedDebugAndroidTest || (adb logcat -d -t 400 | grep -iE "chesstester|mwdat|wearable|AndroidRuntime|chromium|TestRunner" | tail -120; exit 1)
+          script: gradle -p glasses-app :app:connectedDebugAndroidTest || (adb logcat -b crash -d | tail -160; adb logcat -d | grep -E "System.out|chromium" | tail -30; exit 1)
