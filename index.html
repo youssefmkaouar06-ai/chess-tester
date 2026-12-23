@@ -26,7 +26,8 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 #log{margin-top:12px;color:#b4c7bd;font-size:14px;overflow-wrap:anywhere}
 #cam{position:relative;margin-bottom:10px;border-radius:8px;overflow:hidden;background:#000}
 #cam[hidden]{display:none}
-#video{display:block;width:100%}
+#video,#glass{display:block;width:100%}
+#glass[hidden],#video[hidden]{display:none}
 #grid{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #grid path{fill:none;stroke:#f09a4a;stroke-width:1.5;vector-effect:non-scaling-stroke}
 #cam.lost #grid path{stroke:#ff5b5b;stroke-dasharray:5}
@@ -45,7 +46,7 @@ select,.btn{display:block;width:100%;min-height:46px;border-radius:8px;border:1p
 <main>
 <h1>Stockfish Board Tester</h1>
 <div id="say" aria-live="polite"><div id="move">Ready</div><div id="status">Loading Stockfish...</div></div>
-<div id="cam" hidden><video id="video" playsinline muted></video><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
+<div id="cam" hidden><video id="video" playsinline muted></video><img id="glass" alt="" hidden><svg id="grid" viewBox="0 0 100 100" preserveAspectRatio="none"><path/></svg></div>
 <p id="hint" hidden>The orange grid finds your board by itself. Red means it has not found it yet: get the whole board in the picture, or drag the corners. Set up the starting position, then tap Start new game. After that the grid follows the board if the camera moves; keep all four corners in view. Game already going? Tap Check board instead.</p>
 <div class="row" id="camrow"><button class="btn" id="camera">Turn on camera</button><button class="btn" id="auto">Auto check: on</button></div>
 <div id="board"></div>
@@ -78,6 +79,7 @@ let started = false, near = 'w', selected = null, last = null, earlier = '';
 let engine = null, ready = false, searching = false, stale = 0, timer = null;
 
 function speak(text, queue){
+  if(window.Glasses) return Glasses.speak(text, !queue); // the app speaks through the phone's own speaker
   if(!('speechSynthesis' in window)) return;
   if(!queue) speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -228,8 +230,9 @@ function drawGrid(){
 });
 
 function photo(){
-  const v = $('video'); if(!v.videoWidth) return null;
-  const W = 800, H = Math.round(800 * v.videoHeight / v.videoWidth);
+  const v = window.Glasses ? eye : $('video'), w = v && (v.videoWidth || v.naturalWidth); if(!w) return null;
+  if(window.Glasses && Date.now() - eyeTime > 2000) return null; // the glasses' picture has frozen
+  const W = 800, H = Math.round(800 * (v.videoHeight || v.naturalHeight) / w);
   if(shot.width !== W || shot.height !== H){ shot.width = W; shot.height = H; }
   ctx.drawImage(v, 0, 0, W, H);
   return {W, H, px:ctx.getImageData(0, 0, W, H).data};
@@ -751,22 +754,39 @@ function cameraOff(text){
   if(stream) stream.getTracks().forEach(t => t.stop());
   clearInterval(watcher); stream = null; ref = null; lost = false; $('cam').classList.remove('lost','play');
   if(lock){ lock.release().catch(() => {}); lock = null; }
-  $('cam').hidden = $('hint').hidden = true; $('camera').textContent = 'Turn on camera';
+  $('cam').hidden = $('hint').hidden = true; $('camera').textContent = window.Glasses ? 'Connect glasses' : 'Turn on camera';
   if(text) $('status').textContent = text;
 }
 async function awake(){ try{ if(stream && navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); }catch(_){} }
 document.addEventListener('visibilitychange', () => { if(!document.hidden) awake(); });
+function cameraOn(s){
+  stream = s; $('cam').hidden = $('hint').hidden = false; $('camera').textContent = 'Turn off camera';
+  cancel(); started = false; game.reset(); last = selected = null; draw(); drawGrid();
+  $('move').textContent = 'Camera on'; $('status').textContent = 'Line up the grid, then start a new game.';
+  watcher = setInterval(watch, 120); awake();
+}
+// ---- Meta glasses ---- (only inside the Android app, which provides window.Glasses)
+let eye = null, eyeTime = 0, wantEyes = false;
+window.glassesFrame = src => {
+  const im = new Image();
+  im.onload = () => {
+    if(!wantEyes) return;
+    eye = im; eyeTime = Date.now(); $('glass').src = src;
+    if(!stream) cameraOn({getTracks:() => [{stop:() => { wantEyes = false; eye = null; Glasses.stop(); }}]});
+  };
+  im.src = src;
+};
+window.glassesStatus = text => { if(!stream) $('status').textContent = text; };
+window.glassesStopped = text => { if(stream) cameraOff(text); else { wantEyes = false; $('status').textContent = text; } };
+if(window.Glasses){ $('video').hidden = true; $('glass').hidden = false; $('camera').textContent = 'Connect glasses'; }
 $('camera').onclick = async () => {
   if(stream) return cameraOff('Camera off. Tap moves on the board.');
+  if(window.Glasses){ wantEyes = true; $('move').textContent = 'Glasses'; $('status').textContent = 'Connecting to your glasses...'; return Glasses.start(); }
   if(!navigator.mediaDevices){ $('status').textContent = 'Open this page in Chrome using its https link to use the camera.'; return; }
   try{
     const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:960}},audio:false});
     stream = s; s.getVideoTracks()[0].onended = () => { if(stream === s) cameraOff('The camera stopped. Turn it on again.'); };
-    $('video').srcObject = s; await $('video').play();
-    $('cam').hidden = $('hint').hidden = false; $('camera').textContent = 'Turn off camera';
-    cancel(); started = false; game.reset(); last = selected = null; draw(); drawGrid();
-    $('move').textContent = 'Camera on'; $('status').textContent = 'Line up the grid, then start a new game.';
-    watcher = setInterval(watch, 120); awake();
+    $('video').srcObject = s; await $('video').play(); cameraOn(s);
   }catch(e){
     cameraOff(e.name === 'NotAllowedError' ? 'Camera blocked. Tap the icon beside the web address, open Permissions, allow Camera, then reload.' :
       e.name === 'NotFoundError' ? 'No camera found on this device.' : 'The camera could not start. Close other apps using it and try again.');
@@ -777,7 +797,7 @@ $('auto').onclick = () => { auto = !auto; $('auto').textContent = 'Auto check: '
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recog = null, listening = false;
 function micLabel(t){ $('mic').textContent = t; }
-if(!Recognition){ micLabel('Voice: use Chrome'); $('mic').disabled = true; }
+if(!Recognition || window.Glasses){ micLabel(window.Glasses ? 'Voice: Chrome only' : 'Voice: use Chrome'); $('mic').disabled = true; }
 else {
   recog = new Recognition(); recog.lang = 'en-US'; recog.continuous = true;
   recog.onresult = e => {
