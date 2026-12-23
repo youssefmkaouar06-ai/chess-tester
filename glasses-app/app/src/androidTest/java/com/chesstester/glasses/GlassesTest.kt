@@ -74,6 +74,18 @@ class GlassesTest {
     js("document.getElementById('new').click()")
     waitFor("The closer color is White", "started && near === 'w'")
     waitFor("Stockfish plays the first move", "game.history().length === 1")
+    repeat(5) {
+      js("document.getElementById('camera').click()")
+      waitFor("The glasses turn off", "!stream")
+      js("document.getElementById('camera').click()")
+      waitFor("The glasses turn on again", "!!stream && !!eye")
+    }
+    app.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+    waitFor("Leaving the app turns the glasses off", "!stream")
+    app.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+    js("document.getElementById('camera').click()")
+    waitFor("The glasses turn on after coming back", "!!stream && !!eye")
+    waitFor("The game is still there", "started && game.history().length === 1")
     app.close()
     kit.disable()
   }
