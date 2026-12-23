@@ -85,7 +85,9 @@ class GlassesTest {
     app.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
     js("document.getElementById('camera').click()")
     waitFor("The glasses turn on after coming back", "!!stream && !!eye")
-    waitFor("The game is still there", "started && game.history().length === 1")
+    waitFor("The board is found again", "found")
+    js("document.getElementById('sync').click()")
+    waitFor("Check board reads the pieces", "!!setup && Object.keys(setup).length === 32")
     app.close()
     kit.disable()
   }
