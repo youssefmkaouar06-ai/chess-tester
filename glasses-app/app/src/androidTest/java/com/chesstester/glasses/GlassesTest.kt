@@ -74,6 +74,14 @@ class GlassesTest {
     js("document.getElementById('new').click()")
     waitFor("The closer color is White", "started && near === 'w'")
     waitFor("Stockfish plays the first move", "game.history().length === 1")
+    val audio = phone.getSystemService(android.media.AudioManager::class.java)
+    js("Glasses.speak('Testing the voice of the chess app', true)")
+    var heard = false
+    repeat(200) {
+      heard = heard || audio.isMusicActive
+      if (!heard) Thread.sleep(100)
+    }
+    if (heard) println("OK: The phone speaks") else fail("No sound. The page says: " + js("document.getElementById('say').innerText"))
     repeat(5) {
       js("document.getElementById('camera').click()")
       waitFor("The glasses turn off", "!stream")
