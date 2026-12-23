@@ -88,6 +88,12 @@ class GlassesTest {
     waitFor("The board is found again", "found")
     js("document.getElementById('sync').click()")
     waitFor("Check board reads the pieces", "!!setup && Object.keys(setup).length === 32")
+    repeat(4) {
+      app.recreate()
+      waitFor("Stockfish is ready after a restart", "typeof ready !== 'undefined' && ready")
+      js("document.getElementById('camera').click()")
+      waitFor("The glasses turn on after a restart", "!!stream && !!eye")
+    }
     app.close()
     kit.disable()
   }
