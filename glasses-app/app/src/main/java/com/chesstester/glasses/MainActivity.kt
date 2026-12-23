@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Base64
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -80,6 +81,13 @@ class MainActivity : ComponentActivity() {
           // Only the chess page may use the glasses.
           override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
               request.url.host != HOST
+
+          // If Android shuts the page down, open it again instead of closing the app.
+          override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            disconnect()
+            recreate()
+            return true
+          }
         }
     web.addJavascriptInterface(Bridge(), "Glasses")
     setContentView(web)
