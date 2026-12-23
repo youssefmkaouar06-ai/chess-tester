@@ -9,7 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy: {fail-fast: false, matrix: {copy: [1, 2, 3, 4, 5, 6]}}
+    strategy: {fail-fast: false, matrix: {copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -50,4 +50,4 @@ jobs:
           api-level: 34
           target: google_apis
           arch: x86_64
-          script: gradle -p glasses-app :app:connectedDebugAndroidTest; code=$?; adb logcat -d | grep "OK:"; [ $code = 0 ] || (adb logcat -b crash -d | tail -160; adb logcat -d | grep -E "chromium|TestRunner" | tail -40); exit $code
+          script: gradle -p glasses-app :app:connectedDebugAndroidTest; code=$?; adb logcat -d | grep "OK:"; adb logcat -b events -d | grep -E "configuration_changed|chesstester" | grep -E "configuration|relaunch|on_create|on_destroy|crash|died" | tail -30; [ $code = 0 ] || (adb logcat -b crash -d | tail -160; adb logcat -d | grep -E "chromium|TestRunner" | tail -40); exit $code
