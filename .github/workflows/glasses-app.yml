@@ -1,0 +1,36 @@
+name: Build glasses app
+
+on:
+  push:
+    branches: [main]
+    paths: ["glasses-app/**", ".github/workflows/glasses-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.7.1"
+      # Keep one signing key, so a new build installs over the old one.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-key-1
+      - run: gradle -p glasses-app :app:assembleDebug --stacktrace
+      - run: cp glasses-app/app/build/outputs/apk/debug/app-debug.apk chess-glasses.apk
+      - name: Publish the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view glasses-app || gh release create glasses-app --title "Chess Glasses app" --notes "Android app that uses Meta glasses as the camera for the chess page."
+          gh release upload glasses-app chess-glasses.apk --clobber
